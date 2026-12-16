@@ -103,19 +103,26 @@ jobs:
 
       # Upstream 09c1781 (2026-01-29) moved to jsonwebtoken 10 without picking a crypto backend, so every
       # JWT sign/verify panics: any request to /api/admin/* with a well-formed Bearer token (no valid
-      # credentials needed) aborts stat_server. Enable jsonwebtoken's aws_lc_rs backend; aws-lc-rs is
-      # already in Cargo.lock (via rustls), so the lock only gains a dependency edge, no new crates.
+      # credentials needed) aborts stat_server. Enable jsonwebtoken's aws_lc_rs backend: aws-lc-rs is
+      # already in Cargo.lock (via rustls); the only crate the lock may gain is listed in ALLOWED_NEW
+      # (with its crates.io checksum). Anything else fails the build.
       # Skipped automatically once upstream declares the dependency differently.
       - name: Patch jsonwebtoken crypto backend
         working-directory: upstream
         run: |
+          ALLOWED_NEW="untrusted 0.7.1"
+          pkgs() { awk '/^name = /{n=$3} /^version = /{v=$3; gsub(/"/,"",n); gsub(/"/,"",v); print n" "v}' Cargo.lock | sort -u; }
           if grep -qE '^jsonwebtoken = "10\.[^"]*"$' server/Cargo.toml; then
             sed -i -E 's/^jsonwebtoken = "(10\.[^"]*)"$/jsonwebtoken = { version = "\1", features = ["aws_lc_rs"] }/' server/Cargo.toml
-            before="$(grep -c '^\[\[package\]\]' Cargo.lock)"
+            pkgs > /tmp/pkgs.before
             cargo metadata --format-version 1 >/dev/null
-            after="$(grep -c '^\[\[package\]\]' Cargo.lock)"
+            pkgs > /tmp/pkgs.after
             git diff -- server/Cargo.toml Cargo.lock
-            if [ "$before" != "$after" ]; then echo "::error::patch added crates to Cargo.lock ($before -> $after)"; exit 1; fi
+            removed="$(comm -23 /tmp/pkgs.before /tmp/pkgs.after)"
+            added="$(comm -13 /tmp/pkgs.before /tmp/pkgs.after | grep -vxF "$ALLOWED_NEW" || true)"
+            if [ -n "$removed$added" ]; then
+              echo "::error::unexpected Cargo.lock change. removed: [$removed] added: [$added]"; exit 1
+            fi
             echo "jsonwebtoken-aws_lc_rs" > ../PATCHES
           else
             echo "jsonwebtoken line changed upstream; patch not applied"
@@ -202,5 +209,8 @@ jobs:
           fi
           latest=true
           if [ -n "$UPSTREAM_REF" ] && [ "$UPSTREAM_REF" != master ]; then latest=false; fi
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          # No --target: a tag on an older commit whose workflow files differ from main's counts as a
+          # workflow change, which GITHUB_TOKEN may not make (HTTP 403). The attestation records the
+          # exact workflow commit anyway.
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes-file notes.md --latest="$latest"

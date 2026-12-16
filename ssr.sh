@@ -279,6 +279,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 UMask=0077'
 
@@ -328,6 +329,12 @@ Restart=on-failure
 RestartSec=5
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 $HARDENING
+# server only: it needs neither /home nor other processes
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RemoveIPC=yes
 
 [Install]
 WantedBy=multi-user.target
