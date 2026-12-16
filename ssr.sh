@@ -181,6 +181,7 @@ download_verified() { # $1 component -> sets DL_FILE to the verified file
     || die "SHA-256 mismatch for $comp: got $(sha256sum "$out" | cut -d' ' -f1), want $sha"
   info "SHA-256 ok: $sha"
   verify_attestation "$out"
+  chmod 0700 "$out"   # still inside the root-only work dir; lets us run '-t' on it before installing
   DL_FILE="$out"
 }
 
@@ -653,7 +654,10 @@ component_upgrade() { # client|server
     return 0
   fi
   download_verified "$comp"
-  if [ "$1" = server ]; then "$DL_FILE" -t -c "$SERVER_CONF" >/dev/null 2>&1 || die "new stat_server rejects $SERVER_CONF; not upgrading"; fi
+  if [ "$1" = server ] && ! "$DL_FILE" -t -c "$SERVER_CONF" >"$WORK/conftest.log" 2>&1; then
+    cat "$WORK/conftest.log" >&2
+    die "new stat_server rejects $SERVER_CONF; not upgrading"
+  fi
   install_binary "$comp" "$DL_FILE"
   if [ "$1" = client ]; then write_client_unit; else write_server_unit; fi
   if [ "$1" = client ]; then start_client; else start_server; fi || {
