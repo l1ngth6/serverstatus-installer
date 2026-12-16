@@ -101,6 +101,27 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc -V
 
+      # Upstream 09c1781 (2026-01-29) moved to jsonwebtoken 10 without picking a crypto backend, so every
+      # JWT sign/verify panics: any request to /api/admin/* with a well-formed Bearer token (no valid
+      # credentials needed) aborts stat_server. Enable jsonwebtoken's aws_lc_rs backend; aws-lc-rs is
+      # already in Cargo.lock (via rustls), so the lock only gains a dependency edge, no new crates.
+      # Skipped automatically once upstream declares the dependency differently.
+      - name: Patch jsonwebtoken crypto backend
+        working-directory: upstream
+        run: |
+          if grep -qE '^jsonwebtoken = "10\.[^"]*"$' server/Cargo.toml; then
+            sed -i -E 's/^jsonwebtoken = "(10\.[^"]*)"$/jsonwebtoken = { version = "\1", features = ["aws_lc_rs"] }/' server/Cargo.toml
+            before="$(grep -c '^\[\[package\]\]' Cargo.lock)"
+            cargo metadata --format-version 1 >/dev/null
+            after="$(grep -c '^\[\[package\]\]' Cargo.lock)"
+            git diff -- server/Cargo.toml Cargo.lock
+            if [ "$before" != "$after" ]; then echo "::error::patch added crates to Cargo.lock ($before -> $after)"; exit 1; fi
+            echo "jsonwebtoken-aws_lc_rs" > ../PATCHES
+          else
+            echo "jsonwebtoken line changed upstream; patch not applied"
+            : > ../PATCHES
+          fi
+
       - name: Build
         working-directory: upstream
         run: |
@@ -118,6 +139,7 @@ jobs:
             "$src" --version
             cp "$src" "dist/$b-$TARGET"
           done
+          cp PATCHES dist/PATCHES
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -145,8 +167,9 @@ jobs:
           COMMIT: ${{ needs.check.outputs.commit }}
         run: |
           cd dist
+          patches="$(tr -s ' \n' ' ' < PATCHES | sed 's/ $//')"; rm -f PATCHES
           sha256sum stat_* > SHA256SUMS
-          printf 'tag=%s\nupstream=%s\nrust=%s\nbuilt=%s\n' "$TAG" "$COMMIT" "$RUST_TOOLCHAIN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > RELEASE
+          printf 'tag=%s\nupstream=%s\nrust=%s\npatches=%s\nbuilt=%s\n' "$TAG" "$COMMIT" "$RUST_TOOLCHAIN" "${patches:-none}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > RELEASE
           cat SHA256SUMS RELEASE
 
       - name: Attest build provenance
@@ -165,6 +188,8 @@ jobs:
         run: |
           {
             echo "Built from [${UPSTREAM_REPO}@${COMMIT:0:12}](https://github.com/${UPSTREAM_REPO}/commit/${COMMIT}) with Rust ${RUST_TOOLCHAIN}. Static musl, not UPX-packed."
+            echo
+            echo "Build patches: $(sed -n 's/^patches=//p' dist/RELEASE) (see .github/workflows/build.yml)"
             echo
             echo '```'
             cat dist/SHA256SUMS

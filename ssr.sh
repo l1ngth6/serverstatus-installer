@@ -130,8 +130,9 @@ resolve_release() {
   fetch "$base/download/$TAG/SHA256SUMS" "$WORK/SHA256SUMS" || die "release $TAG not found in $SSR_REPO"
   fetch "$base/download/$TAG/RELEASE" "$WORK/RELEASE" 2>/dev/null || : >"$WORK/RELEASE"
   UPSTREAM="$(sed -n 's/^upstream=//p' "$WORK/RELEASE" | head -1)"
+  local patches; patches="$(sed -n 's/^patches=//p' "$WORK/RELEASE" | head -1)"
   SUMS="$WORK/SHA256SUMS"
-  info "release $TAG${UPSTREAM:+ (upstream ${UPSTREAM:0:12})}"
+  info "release $TAG${UPSTREAM:+ (upstream ${UPSTREAM:0:12}${patches:+, build patches: $patches})}"
 }
 
 expected_sha() { # $1 = stat_client | stat_server
@@ -360,10 +361,8 @@ write_client_env() { # addr user gid alias pass extra
       echo "SSR_USER='$user'"
     fi
     echo "SSR_PASS='$pass'"
-    if [ -n "$extra" ]; then
-      check_env_value extra "$extra"
-      echo "SSR_EXTRA_ARGS='$extra'"
-    fi
+    if [ -n "$extra" ]; then check_env_value extra "$extra"; fi
+    echo "SSR_EXTRA_ARGS='$extra'"
   } >"$CLIENT_ENV.tmp"
   chown root:root "$CLIENT_ENV.tmp"; chmod 0600 "$CLIENT_ENV.tmp"
   mv -f "$CLIENT_ENV.tmp" "$CLIENT_ENV"
@@ -457,7 +456,10 @@ client_migrate() {
     mv -f "$OLD_CLIENT_UNIT" "$bk/stat_client.service.removed"
     systemctl daemon-reload
     info "migrated. Old unit saved in $bk. /opt/ServerStatus/client was left in place; delete it when you are happy."
-    case "$addr" in http://*|grpc://*) warn "this client still reports over plain text ($addr)";; esac
+    case "$addr" in
+      http://127.0.0.1*|http://localhost*|http://\[::1\]*) ;;
+      http://*|grpc://*) warn "this client still reports over plain text ($addr)";;
+    esac
   else
     warn "new client failed; restoring the old service"
     systemctl disable --now "$CLIENT_UNIT" >/dev/null 2>&1 || true
@@ -656,7 +658,7 @@ component_upgrade() { # client|server
 
 component_rollback() {
   local comp="stat_$1"
-  [ -f "$BIN_DIR/$comp.prev" ] || die "no previous $comp binary"
+  [ -f "$BIN_DIR/$comp.prev" ] || die "no previous $comp binary to roll back to (ssr.sh keeps one only after an upgrade; a migrated upstream binary is not reused)"
   install -o root -g root -m 0755 "$BIN_DIR/$comp.prev" "$BIN_DIR/.$comp.new"
   mv -f "$BIN_DIR/.$comp.new" "$BIN_DIR/$comp"
   if [ -f "$BIN_DIR/$comp.prev.version" ]; then cp -p "$BIN_DIR/$comp.prev.version" "$BIN_DIR/$comp.version"; else rm -f "$BIN_DIR/$comp.version"; fi

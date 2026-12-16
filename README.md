@@ -25,6 +25,7 @@ ssr.sh ──▶ 默认安装 latest，或用 --version v1.8.2-255ff33 指定版
 
 - 上游 master 出现新提交后，最迟一天内会生成新的 Release。也可以在 Actions 页面手动 Run workflow，指定任意上游分支、tag 或 SHA。
 - 不会自动更新任何机器：只有在机器上执行 `install` 或 `upgrade` 时才会安装新版本，出问题可以用 `rollback` 回到上一版。
+- 构建时只打一个补丁：上游 09c1781（2026-01-29）把 jsonwebtoken 升到 10，却没有启用加密后端，导致任何带格式正确 Bearer token 的 `/api/admin/*` 请求都会让 stat_server 崩溃（无需凭据）。workflow 为 jsonwebtoken 启用 `aws_lc_rs`（该 crate 已在 Cargo.lock 中，不引入新依赖）；上游修好后补丁会自动跳过。已打的补丁写在 Release 的 RELEASE 文件里。
 - 构建产物是静态 musl 二进制，不使用 UPX，并在 x86_64 和 aarch64 原生 runner 上分别构建。
 - 公开仓库连续 60 天没有提交时，GitHub 会自动停用定时任务。需要时去 Actions 页面重新启用即可。
 
