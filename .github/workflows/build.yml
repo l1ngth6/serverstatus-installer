@@ -214,3 +214,79 @@ jobs:
           # exact workflow commit anyway.
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes-file notes.md --latest="$latest"
+
+  # Multi-arch stat_server image (linux/amd64, linux/arm64) from the same binaries as the release.
+  # Pushed to ghcr.io/<owner>/serverstatus-server:<tag> (and :latest for latest releases), with a
+  # build-provenance attestation stored next to it in the registry.
+  image:
+    needs: [check, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write     # push to GHCR
+      id-token: write     # sign the attestation
+      attestations: write # store the attestation
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/serverstatus-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build context
+        run: |
+          mkdir ctx
+          cp dist/stat_server-x86_64-unknown-linux-musl ctx/stat_server-amd64
+          cp dist/stat_server-aarch64-unknown-linux-musl ctx/stat_server-arm64
+          sha256sum ctx/*
+          echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Tags
+        id: tags
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          tags="$IMAGE:$TAG"
+          if [ -z "$UPSTREAM_REF" ] || [ "$UPSTREAM_REF" = master ]; then tags="$tags,$IMAGE:latest"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: docker/server.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=serverstatus-server
+            org.opencontainers.image.description=stat_server from zdz/ServerStatus-Rust, built by ${{ github.repository }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.check.outputs.tag }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.commit }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
