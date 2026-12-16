@@ -73,7 +73,7 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 
 用 `--from` 导入的配置，只会改监听方式：`http_addr` 改为容器内的 0.0.0.0:8080，gRPC 只在容器内监听。原来用 `grpc://` 上报的客户端，需要改为 `https://域名/report`。
 
-**手动部署**：见 [deploy/docker/README.md](deploy/docker/README.md)。那里有 compose.yaml、示例配置、NPM 和 Cloudflare 的设置（包括 Bot Fight Mode 会拦截 `/report` 的问题）、从 aaPanel 迁移的步骤和检查清单。目录结构与脚本生成的相同，两种方式可以混用。
+**手动部署**：见 [deploy/docker/README.md](deploy/docker/README.md)。那里有 compose.yaml、示例配置、NPM 和 Cloudflare 的设置（包括 Bot Fight Mode 可能拦截 `/report` 的问题）、从 aaPanel 迁移的步骤和检查清单。目录结构与脚本生成的相同，两种方式可以混用。
 
 **容器带来的安全收益**：
 

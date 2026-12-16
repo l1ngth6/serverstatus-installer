@@ -950,6 +950,9 @@ conf_test() { # $1 stat_server 二进制, $2 配置文件
   ( set +e; trap - ERR; "$1" -t -c "$2"; exit $? ) >"$WORK/conftest.log" 2>&1
 }
 
+# 改写配置时保留原属主（手动部署的 Docker 配置可能属于普通用户）；原生服务端始终是 root
+conf_owner() { if [ "$SRV_MODE" = docker ] && [ -f "$SRV_CONF" ]; then stat -c %u "$SRV_CONF"; else echo root; fi; }
+
 # 检查配置文件：原生用已安装的 stat_server，Docker 用当前镜像
 srv_conf_test() { # $1 配置文件
   if [ "$SRV_MODE" = docker ]; then docker_conf_test "$(compose_image "$DOCKER_DIR/compose.yaml")" "$1"
@@ -1095,7 +1098,7 @@ server_remove_host() {
   [ "$rc" = 0 ] || die "处理配置失败"
   confirm "删除主机 '$name'？它的客户端将无法再上报" n || die "已取消"
   cp -p "$SRV_CONF" "$SRV_CONF.bak"
-  install -o root -g "$SRV_GROUP" -m 0640 "$WORK/server.toml.new" "$SRV_CONF"
+  install -o "$(conf_owner)" -g "$SRV_GROUP" -m 0640 "$WORK/server.toml.new" "$SRV_CONF"
   apply_server_conf_change
   info "已删除主机 '$name'"
 }
@@ -1126,7 +1129,7 @@ server_edit() {
   confirm "应用修改并重启服务端？" y || die "已放弃修改"
   lint_server_conf "$tmp"
   cp -p "$SRV_CONF" "$SRV_CONF.bak"
-  install -o root -g "$SRV_GROUP" -m 0640 "$tmp" "$SRV_CONF"
+  install -o "$(conf_owner)" -g "$SRV_GROUP" -m 0640 "$tmp" "$SRV_CONF"
   apply_server_conf_change
   info "配置已更新"
 }
@@ -1197,7 +1200,7 @@ need_docker() {
   command -v docker >/dev/null || die "没有找到 docker。Debian：apt install docker.io docker-compose（或按 docs.docker.com 安装 Docker Engine）"
   docker info >/dev/null 2>&1 || die "无法连接 Docker 服务（systemctl start docker？）"
   if docker compose version >/dev/null 2>&1; then DC=(docker compose)
-  elif command -v docker-compose >/dev/null && docker-compose version 2>/dev/null | grep -Eq 'version v?2\.'; then DC=(docker-compose)
+  elif command -v docker-compose >/dev/null && grep -Eq 'version v?2\.' <<<"$(docker-compose version 2>/dev/null)"; then DC=(docker-compose)
   else die "没有 Docker Compose v2（Debian：apt install docker-compose；Docker 官方源：apt install docker-compose-plugin）"; fi
   [[ "$SSR_IMAGE" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || die "SSR_IMAGE 格式不对：$SSR_IMAGE"
   valid_docker_dir "$DOCKER_DIR" || die "Docker 部署目录不合适：$DOCKER_DIR"
@@ -1508,7 +1511,11 @@ docker_init() {
 
   if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && id "$SUDO_USER" >/dev/null 2>&1; then owner="$SUDO_USER"; fi
   if [ ! -d "$DOCKER_DIR" ]; then created_dir=1; fi
-  if [ "$created_dir" = 1 ]; then install -d -o "$owner" -g "$(id -gn "$owner")" -m 0755 "$DOCKER_DIR"; fi
+  if [ "$created_dir" = 1 ]; then
+    # 上一级（通常是 ~/docker）也归该用户，之后可以在里面放其他项目
+    if [ ! -d "$(dirname "$DOCKER_DIR")" ]; then install -d -o "$owner" -g "$(id -gn "$owner")" -m 0755 "$(dirname "$DOCKER_DIR")"; fi
+    install -d -o "$owner" -g "$(id -gn "$owner")" -m 0755 "$DOCKER_DIR"
+  fi
   install -d -o "$DOCKER_UID" -g "$DOCKER_UID" -m 0700 "$DOCKER_DIR/data"
   if [ -n "$from" ]; then docker_import_conf "$from"
   else write_new_server_conf "$SRV_CONF" "$DOCKER_UID" "0.0.0.0:8080" "127.0.0.1:9394" docker; fi
@@ -1537,7 +1544,7 @@ docker_init() {
      Domain 填你的域名；Scheme http，Forward Hostname $DOCKER_CTR，Forward Port 8080；
      Websockets 不用开；打开 Block Common Exploits；
      SSL 页选 Cloudflare 源站证书（Custom），打开 Force SSL 和 HTTP/2。
-  2. Cloudflare：橙云，SSL/TLS 设为 Full (strict)；Bot Fight Mode 会拦截客户端对 /report 的上报，
+  2. Cloudflare：橙云，SSL/TLS 设为 Full (strict)；Bot Fight Mode 可能拦截客户端对 /report 的上报，
      需要为 /report 加 WAF 跳过规则（见 deploy/docker/README.md）。
 TXT
   else

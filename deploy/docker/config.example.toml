@@ -1,5 +1,5 @@
 # ServerStatus-Rust 服务端配置（Docker 部署用的最小示例）。
-# 复制为 ~/docker/serverstatus/config.toml，再用 README.md 里的命令把 __…__ 换成随机值。
+# 复制为 ~/docker/serverstatus/config.toml，再用 README.md 里的命令把占位符换成随机值。
 # 完整的配置项见上游：https://github.com/zdz/ServerStatus-Rust/blob/master/config.toml
 
 # 容器内的监听地址。不映射端口，只由 NPM 经 Docker 网络访问 http://serverstatus:8080

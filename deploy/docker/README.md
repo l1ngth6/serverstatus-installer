@@ -92,7 +92,7 @@ Advanced 的注意事项：
 ## Cloudflare
 
 - 域名开橙云，SSL/TLS 设为 **Full (strict)**（NPM 上用的是源站证书）。
-- **Bot Fight Mode 会拦截客户端上报。** stat_client 每秒向 `/report` POST 一次，User-Agent 是 `stat_client/<版本>`，会被当作自动化流量。
+- **Bot Fight Mode 可能拦截客户端上报。** stat_client 每秒向 `/report` POST 一次，User-Agent 是 `stat_client/<版本>`，可能被当作自动化流量（本仓库没有在真实的 Cloudflare 上验证过）。
   - Pro 及以上套餐（Super Bot Fight Mode）：加一条 WAF 自定义规则，条件是 `http.host eq "status.example.com" and http.request.uri.path eq "/report"`，动作选 Skip，跳过 Super Bot Fight Mode 和托管规则。
   - 免费套餐：Bot Fight Mode 不能被 WAF 规则跳过，只能对整个域关闭它。
   - 另外，也不要对这个主机名设置 Managed Challenge、JS Challenge 之类的规则。
@@ -197,7 +197,7 @@ compose 里的限制：
 ## 检查清单
 
 - [ ] 目录 `~/docker/serverstatus`，只有 `compose.yaml`、`config.toml`、`data/`
-- [ ] `config.toml`：没有 `__` 占位符、没有演示主机，admin_pass/jwt_secret 已填，权限 640 属组 65532
+- [ ] `config.toml`：没有 `__` 开头的占位符、没有演示主机，admin_pass/jwt_secret 已填，权限 640 属组 65532
 - [ ] `data/` 属主 65532，权限 700；迁移时已带上旧的 `stats.json`
 - [ ] 镜像固定到具体 tag，带 `watchtower.enable=false`
 - [ ] 无 `ports:`，只接入 `dockernetwork`（或 `safernet`）
