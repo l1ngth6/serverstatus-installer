@@ -1,0 +1,181 @@
+# Follows zdz/ServerStatus-Rust: every day, if upstream master has a commit with no release here yet,
+# build it for x86_64 and aarch64 (static musl, no UPX) and publish a GitHub Release with
+# SHA256SUMS, a RELEASE file (tag + upstream commit) and a build-provenance attestation.
+# Release tags look like v1.8.2-255ff33 (upstream crate version + upstream short SHA).
+#
+# Manual run: Actions > build > Run workflow; optionally give an upstream ref (branch, tag or SHA).
+name: build
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream ref to build (default: master)"
+        required: false
+        default: master
+      force:
+        description: "Rebuild even if a release for this commit already exists"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: zdz/ServerStatus-Rust
+  RUST_TOOLCHAIN: "1.97.0" # upstream needs >= 1.94
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.up.outputs.commit }}
+      tag: ${{ steps.up.outputs.tag }}
+      build: ${{ steps.up.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ inputs.upstream_ref || 'master' }}
+          path: upstream
+          fetch-depth: 1
+          persist-credentials: false
+      - id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          commit="$(git -C upstream rev-parse HEAD)"
+          version="$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' upstream/server/Cargo.toml | head -1)"
+          [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::cannot read upstream version"; exit 1; }
+          tag="v${version}-${commit:0:7}"
+          build=true
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != true ]; then build=false; fi
+          echo "commit=$commit tag=$tag build=$build"
+          { echo "commit=$commit"; echo "tag=$tag"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.check.outputs.commit }}
+          path: upstream
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools protobuf-compiler cmake file
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+
+      - name: Build
+        working-directory: upstream
+        run: |
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked --target "$TARGET" --bin stat_server --bin stat_client
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          for b in stat_server stat_client; do
+            src="upstream/target/$TARGET/release/$b"
+            strip "$src"
+            file "$src"
+            if file "$src" | grep -q 'dynamically linked'; then echo "::error::$b is not static"; exit 1; fi
+            "$src" --version
+            cp "$src" "dist/$b-$TARGET"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write     # create the release
+      id-token: write     # sign the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS and RELEASE
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          cd dist
+          sha256sum stat_* > SHA256SUMS
+          printf 'tag=%s\nupstream=%s\nrust=%s\nbuilt=%s\n' "$TAG" "$COMMIT" "$RUST_TOOLCHAIN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > RELEASE
+          cat SHA256SUMS RELEASE
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/stat_*
+            dist/SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          {
+            echo "Built from [${UPSTREAM_REPO}@${COMMIT:0:12}](https://github.com/${UPSTREAM_REPO}/commit/${COMMIT}) with Rust ${RUST_TOOLCHAIN}. Static musl, not UPX-packed."
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo
+            echo "Verify: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`"
+          } > notes.md
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          latest=true
+          if [ -n "$UPSTREAM_REF" ] && [ "$UPSTREAM_REF" != master ]; then latest=false; fi
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file notes.md --latest="$latest"
