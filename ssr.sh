@@ -41,6 +41,28 @@ SERVER_UNIT=ssr-server.service
 SERVER_USER=serverstatus
 BACKUP_ROOT=/var/backups/serverstatus
 
+# Docker 部署的服务端（ssr.sh docker …）。默认目录 ~/docker/serverstatus（用 sudo 时是执行 sudo 的
+# 那个用户的家目录），也可用 SSR_DOCKER_DIR 或 docker init 的参数指定；部署后目录记在
+# /etc/serverstatus/docker.dir 里，之后的命令自动找到它。
+DOCKER_DIR_FILE="$CONF_DIR/docker.dir"
+docker_default_dir() {
+  local h=""
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then h="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)"; fi
+  [ -n "$h" ] || h="${HOME:-/root}"
+  printf '%s/docker/serverstatus' "${h%/}"
+}
+if [ -n "${SSR_DOCKER_DIR:-}" ]; then DOCKER_DIR="$SSR_DOCKER_DIR"
+elif [ -r "$DOCKER_DIR_FILE" ]; then DOCKER_DIR="$(head -1 "$DOCKER_DIR_FILE")"
+else DOCKER_DIR="$(docker_default_dir)"; fi
+SSR_IMAGE="${SSR_IMAGE:-ghcr.io/${SSR_REPO%%/*}/serverstatus-server}"; SSR_IMAGE="${SSR_IMAGE,,}"
+DOCKER_UID=65532
+DOCKER_CTR=serverstatus
+
+# server 子命令操作的对象：native（systemd 服务）或 docker（容器）
+SRV_MODE=native
+SRV_CONF="$SERVER_CONF"
+SRV_GROUP="$SERVER_USER"
+
 # 上游 status.sh / one-touch.sh 的安装位置（用于 migrate）
 OLD_CLIENT_UNIT="$UNIT_DIR/stat_client.service"
 OLD_SERVER_UNIT="$UNIT_DIR/stat_server.service"
@@ -101,9 +123,21 @@ ssr.sh $SSR_SCRIPT_VERSION：ServerStatus-Rust 安装与管理（二进制来自
   server show-admin             显示管理后台的账号和密码
   server upgrade | rollback | restart | start | stop | logs | uninstall [--purge]
 
+Docker 服务端（Docker Compose，适合放在 Nginx Proxy Manager / Cloudflare 之后）
+  docker init [目录] [--from 配置文件] [--network 网络 | --port [地址:]端口] [--tz 时区]
+                                部署服务端容器（默认目录 ~/docker/serverstatus，容器名
+                                serverstatus）。--from 导入已有配置（主机和密码不变）；
+                                --network 加入反代所在网络（默认 dockernetwork，不映射端口）；
+                                --port 改为只映射到本机 127.0.0.1；--tz 默认 Asia/Singapore
+  docker add-host | hosts | remove-host | edit | show-admin
+                                同 server 的对应命令，作用于容器的配置
+  docker status | logs [-n 行数] | up | down | restart
+  docker upgrade | rollback     升级镜像（先用新镜像检查配置），或回到上一个镜像
+  docker uninstall [--purge]    删除容器；--purge 把目录（含配置）移到备份目录并删除镜像
+
 其他
   upgrade | rollback | restart | start | stop | logs | uninstall
-                                不写 client/server 时，作用于本机已安装的组件
+                                不写组件时，作用于本机已安装的组件（client/server/docker）
   releases                      列出可安装的版本
   version                       显示脚本版本和已安装的版本
   self-update                   从仓库更新 ssr.sh 本身
@@ -118,6 +152,8 @@ ssr.sh $SSR_SCRIPT_VERSION：ServerStatus-Rust 安装与管理（二进制来自
   SSR_MIRROR    二进制下载镜像前缀（须为 https://），校验和仍直接从 github.com 获取
   SSR_ATTEST    auto | 1 | 0：是否用 gh 校验构建证明（默认 auto）
   SSR_PASS      客户端密码（不会通过 sudo 传递，建议用 --pass-file -）
+  SSR_DOCKER_DIR  Docker 部署目录（默认 ~/docker/serverstatus）
+  SSR_IMAGE     服务端镜像（默认 ghcr.io/<仓库所有者>/serverstatus-server）
 
 权限：help、version、releases、status 普通用户即可运行；其他命令需要 root，
 普通用户运行时脚本会自动用 sudo 重新执行自己。
@@ -207,12 +243,13 @@ ensure_root() {
     die "SSR_PASS 不会通过 sudo 传递（否则密码会出现在进程列表中）。请改用：printf '%s\\n' \"\$SSR_PASS\" | bash $SELF ... --pass-file -"
   fi
   info "此操作需要 root 权限，正在用 sudo 重新运行……"
-  if ! sudo -v; then
+  # 先试免密（NOPASSWD 用户同时属于 %sudo 时，sudo -v 仍会要密码），不行再验证密码
+  if ! sudo -n true 2>/dev/null && ! sudo -v; then
     die "sudo 验证失败：用户 $(id -un) 可能没有 sudo 权限，或需要输入密码但当前没有终端（ssh 请加 -t）。
 请用 root 运行，或让管理员执行：usermod -aG sudo $(id -un)"
   fi
   local envs=() v
-  for v in SSR_REPO SSR_VERSION SSR_ATTEST SSR_MIRROR SSR_BRANCH SSR_YES SSR_NO_TTY EDITOR VISUAL; do
+  for v in SSR_REPO SSR_VERSION SSR_ATTEST SSR_MIRROR SSR_BRANCH SSR_YES SSR_NO_TTY SSR_DOCKER_DIR SSR_IMAGE EDITOR VISUAL; do
     if [ -n "${!v:-}" ]; then envs+=("$v=${!v}"); fi
   done
   exec sudo env "${envs[@]}" bash "$SELF" "${ORIG_ARGS[@]}"
@@ -342,7 +379,7 @@ check_name() { # 主机名、gid 等写进 TOML 字符串的值
   [[ "$2" =~ ^[A-Za-z0-9._@:-]{1,64}$ ]] || die "$1 只能包含字母、数字和 ._@:-（1–64 个字符）：'$2'"
 }
 
-gen_secret() { head -c 18 /dev/urandom | base64 | tr '+/' '-_'; }
+gen_secret() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; } # 48 位 hex，同 openssl rand -hex 24
 
 unit_active() { systemctl is-active --quiet "$1"; }
 
@@ -367,16 +404,21 @@ backup_dir() {
 
 state_zh() {
   case "$1" in
-    active) echo "运行中" ;; inactive) echo "已停止" ;; failed) echo "失败" ;;
+    active|running) echo "运行中" ;; inactive|exited|created) echo "已停止" ;; failed) echo "失败" ;;
+    restarting) echo "反复重启" ;; paused) echo "已暂停" ;;
     activating) echo "启动中" ;; deactivating) echo "停止中" ;; *) echo "${1:-未知}" ;;
   esac
 }
 
 comp_unit() { if [ "$1" = client ]; then echo "$CLIENT_UNIT"; else echo "$SERVER_UNIT"; fi; }
 
-is_installed() { [ -f "$UNIT_DIR/$(comp_unit "$1")" ]; }
+is_installed() { if [ "$1" = docker ]; then docker_installed; else [ -f "$UNIT_DIR/$(comp_unit "$1")" ]; fi; }
 
-need_installed() { is_installed "$1" || die "$1 尚未安装（ssr.sh $1 install 或 ssr.sh $1 migrate）"; }
+need_installed() {
+  is_installed "$1" && return 0
+  if [ "$1" = docker ]; then die "还没有用 Docker 部署服务端（ssr.sh docker init）"; fi
+  die "$1 尚未安装（ssr.sh $1 install 或 ssr.sh $1 migrate）"
+}
 
 # 把 systemd ExecStart= 命令行拆成单词，支持 "双引号" 和 '单引号'。不用 eval，不做通配。
 split_words() { # $1 字符串 -> WORDS 数组
@@ -783,7 +825,20 @@ client_test() {
 
 # ----------------------------------------------------------------------------- 服务端
 
-need_server_conf() { [ -f "$SERVER_CONF" ] || die "没有 $SERVER_CONF（先执行 ssr.sh server install）"; }
+need_server_conf() {
+  [ -f "$SRV_CONF" ] && return 0
+  if [ "$SRV_MODE" = docker ]; then die "没有 $SRV_CONF（先执行 ssr.sh docker init）"; fi
+  die "没有 $SRV_CONF（先执行 ssr.sh server install 或 ssr.sh docker init）"
+}
+
+# server 的配置类子命令：本机没有原生服务端、但有 Docker 部署时，自动操作容器的配置
+select_server_mode() {
+  [ "$SRV_MODE" = native ] || return 0
+  if [ ! -f "$SERVER_CONF" ] && docker_installed; then
+    use_docker_server
+    info "本机的服务端是 Docker 部署（$DOCKER_DIR）"
+  fi
+}
 
 ensure_server_user() {
   if ! id "$SERVER_USER" >/dev/null 2>&1; then
@@ -791,20 +846,28 @@ ensure_server_user() {
   fi
 }
 
-write_new_server_conf() { # http grpc
-  local http="$1" grpc="$2" admin_pass jwt
+write_new_server_conf() { # 文件 属组 http grpc native|docker
+  local f="$1" grp="$2" http="$3" grpc="$4" mode="$5" admin_pass jwt note extra="" show="server"
   admin_pass="$(gen_secret)"; jwt="$(gen_secret)$(gen_secret)"
-  install -d -o root -g root -m 0755 "$CONF_DIR"
-  cat >"$SERVER_CONF.tmp" <<EOF
+  if [ "$mode" = docker ]; then
+    show=docker
+    note="# Runs inside the container. http_addr is reachable only through the reverse-proxy network
+# (or 127.0.0.1 on the host, see compose.yaml); gRPC stays inside the container."
+  else
+    note="# Listens on loopback only; publish it through a TLS reverse proxy (Caddy/nginx)."
+    extra="tls_dir = \"$CONF_DIR/tls\"
+workspace = \"/opt/serverstatus\""
+  fi
+  install -d -o root -g root -m 0755 "$(dirname "$f")"
+  cat >"$f.tmp" <<EOF
 # ServerStatus-Rust server config, generated by ssr.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ).
 # Full reference: https://github.com/zdz/ServerStatus-Rust/blob/master/config.toml
-# Listens on loopback only; publish it through a TLS reverse proxy (Caddy/nginx).
+$note
 http_addr = "$http"
 grpc_addr = "$grpc"
 offline_threshold = 30
 grpc_tls = 0
-tls_dir = "$CONF_DIR/tls"
-workspace = "/opt/serverstatus"
+$extra
 
 admin_user = "admin"
 admin_pass = "$admin_pass"
@@ -813,25 +876,28 @@ jwt_secret = "$jwt"
 notify_interval = 30
 group_gc = 30
 
-# Hosts are added below as [[hosts]] tables by 'ssr.sh server add-host NAME'.
+# Hosts are added below as [[hosts]] tables by 'ssr.sh $show add-host NAME'.
 # Groups (dynamic registration) use [[hosts_group]] tables, e.g.
 # [[hosts_group]]
 # gid = "g1"
 # password = "<long random password>"
 # location = "cn"
 EOF
-  chown root:"$SERVER_USER" "$SERVER_CONF.tmp"; chmod 0640 "$SERVER_CONF.tmp"
-  mv -f "$SERVER_CONF.tmp" "$SERVER_CONF"
-  info "已生成新配置 $SERVER_CONF。管理后台账号 admin，密码：$admin_pass（ssr.sh server show-admin 可再次查看）"
+  chown root:"$grp" "$f.tmp"; chmod 0640 "$f.tmp"
+  mv -f "$f.tmp" "$f"
+  info "已生成新配置 $f。管理后台账号 admin，密码：$admin_pass（ssr.sh $show show-admin 可再次查看）"
 }
 
 lint_server_conf() { # 提示已知的危险配置
   local c="$1"
-  if grep -Eq '^[[:space:]]*(http_addr|grpc_addr)[[:space:]]*=[[:space:]]*"(0\.0\.0\.0|\[::\])' "$c"; then
+  if [ "$SRV_MODE" != docker ] && grep -Eq '^[[:space:]]*(http_addr|grpc_addr)[[:space:]]*=[[:space:]]*"(0\.0\.0\.0|\[::\])' "$c"; then
     warn "$c 监听所有网卡；在 grpc_tls = 0 且没有 TLS 反代时，客户端密码会以明文传输"
   fi
   if grep -Eq 'password[[:space:]]*=[[:space:]]*"(p[0-9]*|pp)"' "$c"; then
-    warn "$c 仍包含上游的演示密码（p1/p2/…/pp），任何人都能用它们上报或注册。请删除或修改（ssr.sh server edit）"
+    warn "$c 仍包含上游的演示密码（p1/p2/…/pp），任何人都能用它们上报或注册。请删除或修改（ssr.sh $([ "$SRV_MODE" = docker ] && echo docker || echo server) edit）"
+  fi
+  if [ "$SRV_MODE" = docker ] && awk '/^[[:space:]]*\[/ { s = ($0 ~ /^[[:space:]]*\[log\]/) } s && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true/ { f = 1 } END { exit !f }' "$c"; then
+    warn "$c 开启了 [log] 通知：它把事件写进容器里的 log_dir，而容器根文件系统只读，服务端会启动失败。请关闭它，或把 log_dir 改成 /data/logs"
   fi
   if grep -Eq '^[[:space:]]*(jwt_secret|admin_pass)[[:space:]]*=[[:space:]]*""' "$c"; then
     warn "$c 的 admin_pass/jwt_secret 为空：每次重启都会随机生成新的，并打印到日志里"
@@ -865,7 +931,7 @@ server_install() {
   download_verified stat_server
   ensure_server_user
   if [ -f "$SERVER_CONF" ]; then info "保留已有配置 $SERVER_CONF"; lint_server_conf "$SERVER_CONF"
-  else write_new_server_conf "$http" "$grpc"; fi
+  else write_new_server_conf "$SERVER_CONF" "$SERVER_USER" "$http" "$grpc" native; fi
   install_binary stat_server "$DL_FILE"
   write_server_unit
   start_unit server || die "服务端没能保持运行，请看上面的日志"
@@ -884,20 +950,30 @@ conf_test() { # $1 stat_server 二进制, $2 配置文件
   ( set +e; trap - ERR; "$1" -t -c "$2"; exit $? ) >"$WORK/conftest.log" 2>&1
 }
 
-# 配置刚改过、旧版本在 $SERVER_CONF.bak：检查并重启，失败则还原
+# 检查配置文件：原生用已安装的 stat_server，Docker 用当前镜像
+srv_conf_test() { # $1 配置文件
+  if [ "$SRV_MODE" = docker ]; then docker_conf_test "$(compose_image "$DOCKER_DIR/compose.yaml")" "$1"
+  else conf_test "$BIN_DIR/stat_server" "$1"; fi
+}
+
+srv_restart() {
+  if [ "$SRV_MODE" = docker ]; then docker_restart
+  else systemctl restart "$SERVER_UNIT"; wait_active "$SERVER_UNIT"; fi
+}
+
+# 配置刚改过、旧版本在 $SRV_CONF.bak：检查并重启，失败则还原
 apply_server_conf_change() {
-  if ! conf_test "$BIN_DIR/stat_server" "$SERVER_CONF"; then
+  if ! srv_conf_test "$SRV_CONF"; then
     cat "$WORK/conftest.log" >&2 || true
-    mv -f "$SERVER_CONF.bak" "$SERVER_CONF"; die "配置检查没有通过，已还原"
+    mv -f "$SRV_CONF.bak" "$SRV_CONF"; die "配置检查没有通过，已还原"
   fi
-  if is_installed server; then
-    systemctl restart "$SERVER_UNIT"
-    if ! wait_active "$SERVER_UNIT"; then
-      mv -f "$SERVER_CONF.bak" "$SERVER_CONF"; systemctl restart "$SERVER_UNIT" || true
+  if { [ "$SRV_MODE" = docker ] && docker_installed; } || { [ "$SRV_MODE" = native ] && is_installed server; }; then
+    if ! srv_restart; then
+      mv -f "$SRV_CONF.bak" "$SRV_CONF"; srv_restart || true
       die "服务端用新配置启动失败，已还原"
     fi
   fi
-  rm -f "$SERVER_CONF.bak"
+  rm -f "$SRV_CONF.bak"
 }
 
 server_add_host() {
@@ -921,17 +997,17 @@ server_add_host() {
   check_name 主机名 "$name"
   [ -z "$alias" ] || [[ "$alias" =~ ^[^\"\\]{1,64}$ ]] || die "alias 不能包含引号或反斜杠"
   [ -z "$loc" ] || [[ "$loc" =~ ^[^\"\\]{1,16}$ ]] || die "location 不能包含引号或反斜杠"
-  if grep -Eq "^[[:space:]]*hosts[[:space:]]*=" "$SERVER_CONF"; then
-    die "$SERVER_CONF 使用内联的 hosts = [...] 写法，请用 ssr.sh server edit 手动添加"
+  if grep -Eq "^[[:space:]]*hosts[[:space:]]*=" "$SRV_CONF"; then
+    die "$SRV_CONF 使用内联的 hosts = [...] 写法，请用 ssr.sh server edit 手动添加"
   fi
-  if grep -Eq "name[[:space:]]*=[[:space:]]*\"$name\"" "$SERVER_CONF"; then die "主机 '$name' 已存在"; fi
+  if grep -Eq "name[[:space:]]*=[[:space:]]*\"$name\"" "$SRV_CONF"; then die "主机 '$name' 已存在"; fi
   local pass; pass="$(gen_secret)"
-  cp -p "$SERVER_CONF" "$SERVER_CONF.bak"
+  cp -p "$SRV_CONF" "$SRV_CONF.bak"
   {
     printf '\n[[hosts]]\nname = "%s"\npassword = "%s"\n' "$name" "$pass"
     [ -z "$alias" ] || printf 'alias = "%s"\n' "$alias"
     [ -z "$loc" ] || printf 'location = "%s"\n' "$loc"
-  } >>"$SERVER_CONF"
+  } >>"$SRV_CONF"
   apply_server_conf_change
   info "已添加主机 '$name'。它的密码（只显示这一次）："
   printf '%s\n' "$pass"
@@ -980,7 +1056,7 @@ server_hosts() {
       if ($0 ~ /^[[:space:]]*disabled[[:space:]]*=/) ds = $0
     }
     END { flush(); if (n == 0) print "（还没有主机，用 ssr.sh server add-host 添加）" }
-  ' "$SERVER_CONF"
+  ' "$SRV_CONF"
 }
 
 server_remove_host() {
@@ -1009,17 +1085,17 @@ server_remove_host() {
       } else print
     }
     END { flush(); if (!removed) exit 3 }
-  ' "$SERVER_CONF" >"$WORK/server.toml.new" || rc=$?
+  ' "$SRV_CONF" >"$WORK/server.toml.new" || rc=$?
   if [ "$rc" = 3 ]; then
-    if grep -Eq "name[[:space:]]*=[[:space:]]*\"$name\"" "$SERVER_CONF"; then
+    if grep -Eq "name[[:space:]]*=[[:space:]]*\"$name\"" "$SRV_CONF"; then
       die "主机 '$name' 写在内联的 hosts = [...] 里，请用 ssr.sh server edit 手动删除"
     fi
     die "没有找到主机 '$name'（ssr.sh server hosts 查看列表）"
   fi
   [ "$rc" = 0 ] || die "处理配置失败"
   confirm "删除主机 '$name'？它的客户端将无法再上报" n || die "已取消"
-  cp -p "$SERVER_CONF" "$SERVER_CONF.bak"
-  install -o root -g "$SERVER_USER" -m 0640 "$WORK/server.toml.new" "$SERVER_CONF"
+  cp -p "$SRV_CONF" "$SRV_CONF.bak"
+  install -o root -g "$SRV_GROUP" -m 0640 "$WORK/server.toml.new" "$SRV_CONF"
   apply_server_conf_change
   info "已删除主机 '$name'"
 }
@@ -1034,23 +1110,23 @@ server_edit() {
   [ -n "$ed" ] || die "没有找到编辑器，请安装 nano 或设置 EDITOR"
   read -ra edcmd <<<"$ed"
   local tmp="$WORK/server.toml"
-  cp "$SERVER_CONF" "$tmp"
+  cp "$SRV_CONF" "$tmp"
   while :; do
     if tty_ok; then "${edcmd[@]}" "$tmp" </dev/tty; else "${edcmd[@]}" "$tmp"; fi
-    if cmp -s "$tmp" "$SERVER_CONF"; then info "配置没有修改"; return 0; fi
-    if conf_test "$BIN_DIR/stat_server" "$tmp"; then break; fi
+    if cmp -s "$tmp" "$SRV_CONF"; then info "配置没有修改"; return 0; fi
+    if srv_conf_test "$tmp"; then break; fi
     cat "$WORK/conftest.log" >&2
     warn "配置检查没有通过"
     if tty_ok && [ "$ASSUME_YES" != 1 ] && confirm "重新编辑？（选 n 放弃修改）" y; then continue; fi
     die "已放弃修改，原配置未动"
   done
   if tty_ok && command -v diff >/dev/null; then
-    diff -u "$SERVER_CONF" "$tmp" | sed -E 's/((password|admin_pass|jwt_secret)[[:space:]]*=[[:space:]]*)"[^"]*"/\1"***"/g' | head -60 >/dev/tty || true
+    diff -u "$SRV_CONF" "$tmp" | sed -E 's/((password|admin_pass|jwt_secret)[[:space:]]*=[[:space:]]*)"[^"]*"/\1"***"/g' | head -60 >/dev/tty || true
   fi
   confirm "应用修改并重启服务端？" y || die "已放弃修改"
   lint_server_conf "$tmp"
-  cp -p "$SERVER_CONF" "$SERVER_CONF.bak"
-  install -o root -g "$SERVER_USER" -m 0640 "$tmp" "$SERVER_CONF"
+  cp -p "$SRV_CONF" "$SRV_CONF.bak"
+  install -o root -g "$SRV_GROUP" -m 0640 "$tmp" "$SRV_CONF"
   apply_server_conf_change
   info "配置已更新"
 }
@@ -1058,10 +1134,11 @@ server_edit() {
 server_show_admin() {
   need_server_conf
   local u p
-  u="$(sed -nE 's/^[[:space:]]*admin_user[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SERVER_CONF" | head -1)"
-  p="$(sed -nE 's/^[[:space:]]*admin_pass[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SERVER_CONF" | head -1)"
+  u="$(sed -nE 's/^[[:space:]]*admin_user[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SRV_CONF" | head -1)"
+  p="$(sed -nE 's/^[[:space:]]*admin_pass[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SRV_CONF" | head -1)"
   printf '管理后台账号：%s\n' "${u:-admin}"
   if [ -n "$p" ]; then printf '管理后台密码：%s\n' "$p"
+  elif [ "$SRV_MODE" = docker ]; then printf '管理后台密码：配置里为空，每次启动随机生成，见 docker logs %s 2>&1 | grep -i admin\n' "$DOCKER_CTR"
   else printf '管理后台密码：配置里为空，每次启动随机生成，见 journalctl -u %s | grep admin_pass\n' "$SERVER_UNIT"; fi
 }
 
@@ -1110,6 +1187,473 @@ server_migrate() {
     systemctl enable --now stat_server.service || true
     die "迁移已回退"
   fi
+}
+
+# ----------------------------------------------------------------------------- Docker 服务端
+
+DC=()
+need_docker() {
+  [ ${#DC[@]} -eq 0 ] || return 0
+  command -v docker >/dev/null || die "没有找到 docker。Debian：apt install docker.io docker-compose（或按 docs.docker.com 安装 Docker Engine）"
+  docker info >/dev/null 2>&1 || die "无法连接 Docker 服务（systemctl start docker？）"
+  if docker compose version >/dev/null 2>&1; then DC=(docker compose)
+  elif command -v docker-compose >/dev/null && docker-compose version 2>/dev/null | grep -Eq 'version v?2\.'; then DC=(docker-compose)
+  else die "没有 Docker Compose v2（Debian：apt install docker-compose；Docker 官方源：apt install docker-compose-plugin）"; fi
+  [[ "$SSR_IMAGE" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || die "SSR_IMAGE 格式不对：$SSR_IMAGE"
+  valid_docker_dir "$DOCKER_DIR" || die "Docker 部署目录不合适：$DOCKER_DIR"
+}
+
+valid_docker_dir() { [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ ]] && [[ "$1" != *..* ]] && [ "$1" != / ]; }
+
+docker_installed() { [ -f "$DOCKER_DIR/compose.yaml" ]; }
+
+use_docker_server() { need_docker; SRV_MODE=docker; SRV_CONF="$DOCKER_DIR/config.toml"; SRV_GROUP="$DOCKER_UID"; }
+
+dc() { "${DC[@]}" --project-directory "$DOCKER_DIR" -f "$DOCKER_DIR/compose.yaml" "$@"; }
+
+compose_image() { sed -nE 's/^[[:space:]]*image:[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' "$1" | head -1; }
+
+image_tag() { local r="${1%@*}"; printf '%s' "${r##*:}"; }
+
+ctr_state() { docker inspect -f '{{.State.Status}}' "$DOCKER_CTR" 2>/dev/null || echo "未创建"; }
+
+# 镜像里的 stat_server 必须与该 Release 的 SHA256SUMS 一致（SHA256SUMS 直接取自 github.com）；
+# 有已登录的 gh 时再校验镜像的构建证明。
+verify_image() { # $1 仓库:tag@sha256:…, $2 sha256:…
+  local ref="$1" digest="$2" cid want have
+  want="$(expected_sha stat_server)"
+  cid="$(docker create --pull never "$ref")"
+  if ! docker cp "$cid:/usr/local/bin/stat_server" "$WORK/image.stat_server" >/dev/null 2>&1; then
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    die "无法从镜像中取出 /usr/local/bin/stat_server"
+  fi
+  docker rm -f "$cid" >/dev/null
+  have="$(sha256sum "$WORK/image.stat_server" | cut -d' ' -f1)"; rm -f "$WORK/image.stat_server"
+  [ "$have" = "$want" ] || die "镜像里的 stat_server 与 $TAG 的 SHA256SUMS 不一致（$have，应为 $want）"
+  info "镜像内 stat_server 的 SHA-256 与 Release 校验和一致：$want"
+  [ "$SSR_ATTEST" = 0 ] && return 0
+  if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+    gh attestation verify "oci://$SSR_IMAGE@$digest" --repo "$SSR_REPO" \
+        --signer-workflow "$SSR_REPO/.github/workflows/build.yml" >/dev/null 2>"$WORK/attest.err" \
+      || { cat "$WORK/attest.err" >&2; die "镜像构建证明校验失败：$SSR_IMAGE@$digest"; }
+    info "镜像构建证明校验通过（$SSR_REPO build.yml）"
+  elif [ "$SSR_ATTEST" = 1 ]; then
+    die "SSR_ATTEST=1，但没有找到已登录的 gh"
+  fi
+}
+
+# 拉取 SSR_VERSION 对应的镜像，校验后返回固定到 digest 的引用 -> D_REF
+D_REF=""
+docker_pull_release() {
+  resolve_release
+  local ref="$SSR_IMAGE:$TAG" digest
+  info "拉取镜像 $ref"
+  docker pull -q "$ref" >/dev/null \
+    || die "拉取 $ref 失败。镜像是否公开？早于镜像发布的版本没有镜像（ssr.sh releases 查看版本）"
+  digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" \
+    | awk -v p="$SSR_IMAGE@" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }')"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "无法取得 $ref 的 digest"
+  verify_image "$ref@$digest" "$digest"
+  D_REF="$ref@$digest"
+}
+
+# 用指定镜像检查配置：与正式运行相同的用户和限制，不联网
+docker_conf_test() { # $1 镜像, $2 配置文件
+  local t="$DOCKER_DIR/.conftest.toml" rc=0
+  mkwork
+  # 正在使用的配置直接挂载（连权限一起检查）；编辑中的临时文件复制一份再挂载
+  if [ "$2" -ef "$DOCKER_DIR/config.toml" ]; then t="$2"
+  else install -o root -g "$DOCKER_UID" -m 0640 "$2" "$t"; fi
+  ( set +e; trap - ERR
+    docker run --rm --pull never --network none --read-only --cap-drop ALL \
+      --security-opt no-new-privileges --user "$DOCKER_UID:$DOCKER_UID" \
+      -v "$t:/config/config.toml:ro" "$1" -t -c /config/config.toml
+    exit $? ) >"$WORK/conftest.log" 2>&1 || rc=$?
+  rm -f "$DOCKER_DIR/.conftest.toml"
+  return "$rc"
+}
+
+docker_wait_running() {
+  local i s1 s2
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    s1="$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$DOCKER_CTR" 2>/dev/null || true)"
+    if [ "${s1%% *}" = running ]; then
+      # 几秒后仍是同一次启动，说明没有启动即崩溃
+      sleep 3
+      s2="$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$DOCKER_CTR" 2>/dev/null || true)"
+      [ "$s1" = "$s2" ] && return 0
+    fi
+  done
+  return 1
+}
+
+docker_show_fail() { docker logs --tail 30 "$DOCKER_CTR" >&2 2>&1 || true; }
+
+docker_start() { # 按 compose.yaml 创建/更新容器并等待它稳定运行
+  dc up -d --remove-orphans || { docker_show_fail; return 1; }
+  if docker_wait_running; then info "Docker 服务端已运行（容器 $DOCKER_CTR，$(image_tag "$(compose_image "$DOCKER_DIR/compose.yaml")")）"
+  else docker_show_fail; return 1; fi
+}
+
+docker_restart() { dc restart >/dev/null 2>&1 && docker_wait_running; }
+
+# 修改 TOML 顶层（第一个 [表] 之前）的键；没有就加上
+set_toml_top() { # 文件 键 值（已带引号）
+  local f="$1" k="$2" v="$3"
+  awk -v k="$k" -v v="$v" '
+    !intab && /^[[:space:]]*\[/ { intab = 1; if (!done) { print k " = " v; done = 1 } }
+    !intab && $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { if (!done) { print k " = " v; done = 1 }; next }
+    { print }
+    END { if (!done) print k " = " v }
+  ' "$f" >"$f.tmp"
+  cat "$f.tmp" >"$f"; rm -f "$f.tmp"
+}
+
+toml_top_value() { # 文件 键 -> 顶层键的值（去掉引号）
+  awk -v k="$2" '
+    /^[[:space:]]*\[/ { exit }
+    $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v); gsub(/"/, "", v); print v; exit }
+  ' "$1"
+}
+
+# 导入已有配置：主机、分组、密码、通知等保持不变，只改监听方式
+docker_import_conf() { # $1 来源配置
+  local src="$1" dst="$DOCKER_DIR/config.toml" t="$DOCKER_DIR/.config.toml.new" og ot d st
+  og="$(toml_top_value "$src" grpc_addr)"; ot="$(toml_top_value "$src" grpc_tls)"
+  install -o root -g "$DOCKER_UID" -m 0640 "$src" "$t"
+  set_toml_top "$t" http_addr '"0.0.0.0:8080"'
+  set_toml_top "$t" grpc_addr '"127.0.0.1:9394"'
+  set_toml_top "$t" grpc_tls 0
+  mv -f "$t" "$dst"
+  info "已导入 $src → $dst（http_addr 改为容器内的 0.0.0.0:8080；gRPC 只在容器内监听；grpc_tls 关闭）"
+  case "${og:-0.0.0.0:9394}" in
+    127.0.0.1:*|localhost:*|"[::1]:"*) ;;
+    *) warn "原配置的 gRPC 对外提供服务（${og:-0.0.0.0:9394}${ot:+，grpc_tls=$ot}）。Docker 部署只经反代提供 HTTP，用 grpc:// 或 grpcs:// 上报的客户端需要改地址：
+  sudo bash ssr.sh client reconfig --addr https://你的域名/report" ;;
+  esac
+  # 每台主机的月流量基数保存在工作目录的 stats.json，一并带过来
+  d="$(dirname "$src")"
+  for st in "$d/stats.json" "$STATE_DIR/stats.json" /opt/ServerStatus/stats.json; do
+    if [ -f "$st" ]; then
+      install -o "$DOCKER_UID" -g "$DOCKER_UID" -m 0600 "$st" "$DOCKER_DIR/data/stats.json"
+      info "已复制流量统计 $st"
+      break
+    fi
+  done
+}
+
+docker_proxy_networks() { # 候选网络：约定的 dockernetwork/safernet，以及 NPM 容器所在的自定义网络
+  local id n
+  {
+    for n in dockernetwork safernet; do
+      if docker network inspect "$n" >/dev/null 2>&1; then echo "$n"; fi
+    done
+    docker ps --format '{{.ID}} {{.Image}}' | awk '$2 ~ /nginx-proxy-manager/ { print $1 }' | while read -r id; do
+      docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$id"
+    done
+  } | grep -Ev '^(bridge|host|none)?$' | awk '!seen[$0]++' || true
+}
+
+net_hint() { # 网络的说明
+  case "$1" in
+    dockernetwork) echo "普通服务网络（推荐）" ;;
+    safernet) echo "敏感服务网络：与其他被反代的容器隔离" ;;
+    *) echo "Nginx Proxy Manager 所在的网络" ;;
+  esac
+}
+
+port_busy() { # $1 端口
+  command -v ss >/dev/null || return 1
+  [ -n "$(ss -Hltn "( sport = :$1 )" 2>/dev/null)" ]
+}
+
+valid_tz() { [[ "$1" =~ ^[A-Za-z0-9_+/-]{1,64}$ ]]; }
+
+write_compose() { # $1 镜像引用, $2 网络名（或空）, $3 端口绑定（或空）, $4 时区
+  local f="$DOCKER_DIR/compose.yaml"
+  {
+    cat <<YAML
+# ServerStatus-Rust 服务端。由 ssr.sh 生成（github.com/$SSR_REPO），也可以手动修改。
+#   配置 ./config.toml（含密码：root:$DOCKER_UID 0640，只读挂载）；数据 ./data（stats.json，月流量基数）
+#   升级：ssr.sh docker upgrade（先用新镜像检查配置）；或改下面的 tag 后 docker compose pull && docker compose up -d
+#   gRPC 不对外；客户端上报地址 https://<你的域名>/report
+name: serverstatus
+
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  server:
+    # 固定到具体版本，不跟随 latest；Watchtower 不会自动更新它（见下方 labels）
+    image: $1
+    container_name: $DOCKER_CTR
+    restart: unless-stopped
+    user: "$DOCKER_UID:$DOCKER_UID"
+    working_dir: /data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      TZ: $4 # 改成你的时区
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - ./data:/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+    logging: *default-logging
+YAML
+    if [ -n "$2" ]; then
+      printf '    networks:\n      - %s\n\nnetworks:\n  %s:\n    external: true\n' "$2" "$2"
+    else
+      printf '    ports:\n      - "%s:8080"\n' "$3"
+    fi
+  } >"$f.tmp"
+  chmod 0644 "$f.tmp"
+  mv -f "$f.tmp" "$f"
+}
+
+docker_smoke() { # 从宿主机直接访问容器，确认 HTTP 服务正常
+  local ip code
+  command -v curl >/dev/null || return 0
+  ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$DOCKER_CTR" 2>/dev/null | awk '{ print $1 }')"
+  [ -n "$ip" ] || return 0
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$ip:8080/" || true)"
+  if [ "$code" = 200 ]; then info "容器的 HTTP 服务正常（$ip:8080）"
+  else warn "访问容器 http://$ip:8080/ 返回 ${code:-无响应}"; fi
+}
+
+docker_init() {
+  local dir="" from="" net="" port="" tz="Asia/Singapore" nets=() c opts=() bind="" created_dir=0 hp owner=root npm_ip
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from|--network|--port|--tz)
+        [ $# -ge 2 ] || die "$1 后面缺少值"
+        case "$1" in --from) from="$2" ;; --network) net="$2" ;; --port) port="$2" ;; --tz) tz="$2" ;; esac
+        shift 2 ;;
+      --*) die "未知参数：$1" ;;
+      *) [ -z "$dir" ] || die "多余的参数：$1"; dir="$1"; shift ;;
+    esac
+  done
+  [ -z "$net" ] || [ -z "$port" ] || die "--network 和 --port 只能二选一"
+  valid_tz "$tz" || die "时区格式不对：$tz"
+  if [ -n "$dir" ]; then
+    case "$dir" in /*) ;; *) dir="$(pwd -P)/$dir" ;; esac
+    DOCKER_DIR="${dir%/}"
+  fi
+  need_docker
+  use_docker_server
+  if docker_installed; then die "$DOCKER_DIR 已经有部署（ssr.sh docker status / upgrade）"; fi
+  if [ -e "$DOCKER_DIR/config.toml" ]; then die "$DOCKER_DIR/config.toml 已存在，请先移走，或用 --from 指定它"; fi
+  if docker inspect "$DOCKER_CTR" >/dev/null 2>&1; then die "已有名为 $DOCKER_CTR 的容器，请先删除它"; fi
+  info "部署目录：$DOCKER_DIR"
+
+  # 配置来源
+  if [ -z "$from" ] && tty_ok && [ "$ASSUME_YES" != 1 ]; then
+    for c in "$SERVER_CONF" "${OLD_SERVER_CONFS[@]}"; do
+      if [ -f "$c" ]; then
+        if confirm "检测到本机已有服务端配置 $c，导入它（主机和密码保持不变）？" y; then from="$c"; fi
+        break
+      fi
+    done
+  fi
+  if [ -n "$from" ]; then
+    [ -f "$from" ] || die "找不到 $from"
+    from="$(readlink -f -- "$from")"
+  fi
+
+  # 反代方式：默认加入已有的 dockernetwork，由 NPM 用容器名反代，不映射端口
+  if [ -z "$net" ] && [ -z "$port" ]; then
+    mapfile -t nets < <(docker_proxy_networks)
+    if tty_ok && [ "$ASSUME_YES" != 1 ]; then
+      tty_print '反代方式（Nginx Proxy Manager 用容器名 %s 访问它）：\n' "$DOCKER_CTR"
+      for c in "${nets[@]}"; do opts+=("加入网络 $c（$(net_hint "$c")）"); done
+      opts+=("加入其他已有的 Docker 网络")
+      opts+=("不加入网络，只映射到宿主机 127.0.0.1（由宿主机上的 nginx/Caddy/aaPanel 反代）")
+      choose "请选择" "${opts[@]}"
+      if [ "$CHOICE" -le ${#nets[@]} ]; then net="${nets[CHOICE-1]}"
+      elif [ "$CHOICE" -eq $((${#nets[@]} + 1)) ]; then
+        docker network ls --format '  {{.Name}}' | grep -Ev '^  (bridge|host|none)$' >/dev/tty || true
+        ask_required "网络名"; net="$ANSWER"
+      else
+        ask "映射到宿主机的端口" 8080; port="$ANSWER"
+      fi
+    elif [ ${#nets[@]} -gt 0 ]; then
+      net="${nets[0]}"; info "使用 Docker 网络 $net"
+    else
+      die "没有找到 dockernetwork 或 Nginx Proxy Manager 所在的网络。请用 --network 网络名 指定，或用 --port 8080 只映射到本机"
+    fi
+  fi
+  if [ -n "$net" ]; then
+    [[ "$net" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "网络名不合法：$net"
+    docker network inspect "$net" >/dev/null 2>&1 || die "Docker 网络 $net 不存在（docker network ls 查看）"
+  else
+    if [[ "$port" =~ ^[0-9]+$ ]]; then bind="127.0.0.1:$port"; else bind="$port"; fi
+    valid_listen "$bind" || die "--port 应为 端口 或 地址:端口"
+    hp="${bind##*:}"
+    [ "$hp" -ge 1 ] && [ "$hp" -le 65535 ] || die "端口不对：$hp"
+    case "$bind" in 127.0.0.1:*|"[::1]:"*) ;;
+      *) warn "端口映射到 $bind：Docker 发布的端口会绕过 ufw/firewalld，能访问这个地址的人都能直连（明文 HTTP）。一般只应映射到 127.0.0.1" ;;
+    esac
+    if port_busy "$hp"; then die "端口 $hp 已被占用（本机的原生服务端？）。换一个：--port 8081"; fi
+  fi
+
+  docker_pull_release
+
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && id "$SUDO_USER" >/dev/null 2>&1; then owner="$SUDO_USER"; fi
+  if [ ! -d "$DOCKER_DIR" ]; then created_dir=1; fi
+  if [ "$created_dir" = 1 ]; then install -d -o "$owner" -g "$(id -gn "$owner")" -m 0755 "$DOCKER_DIR"; fi
+  install -d -o "$DOCKER_UID" -g "$DOCKER_UID" -m 0700 "$DOCKER_DIR/data"
+  if [ -n "$from" ]; then docker_import_conf "$from"
+  else write_new_server_conf "$SRV_CONF" "$DOCKER_UID" "0.0.0.0:8080" "127.0.0.1:9394" docker; fi
+  lint_server_conf "$SRV_CONF"
+  if ! docker_conf_test "$D_REF" "$SRV_CONF"; then
+    cat "$WORK/conftest.log" >&2 || true
+    if [ -n "$from" ]; then
+      rm -f "$SRV_CONF" "$DOCKER_DIR/data/stats.json"
+      if [ "$created_dir" = 1 ]; then rmdir "$DOCKER_DIR/data" "$DOCKER_DIR" 2>/dev/null || true; fi
+    fi
+    die "配置检查没有通过（${from:+导入的 }$SRV_CONF），没有启动容器"
+  fi
+  write_compose "$D_REF" "$net" "$bind" "$tz"
+  chown "$owner":"$(id -gn "$owner")" "$DOCKER_DIR/compose.yaml"
+  install -d -o root -g root -m 0755 "$CONF_DIR"
+  printf '%s\n' "$DOCKER_DIR" >"$DOCKER_DIR_FILE"; chmod 0644 "$DOCKER_DIR_FILE"
+  docker_start || die "容器没能保持运行，请看上面的日志（配置在 $DOCKER_DIR）"
+  docker_smoke
+  if [ -n "$net" ]; then
+    npm_ip="$(docker network inspect "$net" -f '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}' 2>/dev/null \
+      | awk '$1 ~ /npm|nginx-proxy-manager|proxy/ { sub(/\/.*/, "", $2); print $1 " " $2; exit }')"
+    cat >&2 <<TXT
+
+下一步：
+  1. Nginx Proxy Manager${npm_ip:+（$npm_ip）} → Proxy Hosts → Add Proxy Host：
+     Domain 填你的域名；Scheme http，Forward Hostname $DOCKER_CTR，Forward Port 8080；
+     Websockets 不用开；打开 Block Common Exploits；
+     SSL 页选 Cloudflare 源站证书（Custom），打开 Force SSL 和 HTTP/2。
+  2. Cloudflare：橙云，SSL/TLS 设为 Full (strict)；Bot Fight Mode 会拦截客户端对 /report 的上报，
+     需要为 /report 加 WAF 跳过规则（见 deploy/docker/README.md）。
+TXT
+  else
+    cat >&2 <<TXT
+
+下一步：
+  1. 让宿主机上的反代（nginx/Caddy/aaPanel）把 https://你的域名 转发到 http://$bind 。
+  2. 经过 Cloudflare 时：SSL/TLS 设为 Full (strict)；为 /report 加 WAF 跳过规则（见 deploy/docker/README.md）。
+TXT
+  fi
+  cat >&2 <<TXT
+  3. 添加主机：sudo bash ssr.sh docker add-host <名字>${from:+（导入的主机已经在配置里：ssr.sh docker hosts）}
+  4. 客户端上报地址：https://你的域名/report
+     新客户端：sudo bash ssr.sh client install --addr https://你的域名/report --user <名字>
+     已有客户端：sudo bash ssr.sh client reconfig --addr https://你的域名/report
+  管理后台账号：sudo bash ssr.sh docker show-admin
+  日常命令：cd $DOCKER_DIR && docker compose logs（或 ssr.sh docker status / logs / upgrade）
+TXT
+  if is_installed server; then
+    warn "本机还装着原生服务端（$SERVER_UNIT）。确认 Docker 版正常、客户端都已切换后，可执行：sudo bash ssr.sh server uninstall"
+  fi
+}
+
+docker_upgrade() {
+  local f="$DOCKER_DIR/compose.yaml" cur
+  cur="$(compose_image "$f")"
+  docker_pull_release
+  if [ "${cur#*@}" = "${D_REF#*@}" ]; then info "Docker 服务端已是 $TAG"; return 0; fi
+  if ! docker_conf_test "$D_REF" "$SRV_CONF"; then
+    cat "$WORK/conftest.log" >&2 || true
+    die "新镜像（$TAG）不接受 $SRV_CONF，没有升级"
+  fi
+  cp -p "$f" "$f.prev"
+  sed -i -E "s|^([[:space:]]*image:[[:space:]]*).*|\\1$D_REF|" "$f"
+  if docker_start; then
+    info "Docker 服务端已从 $(image_tag "$cur") 升级到 $TAG（ssr.sh docker rollback 可回到上一版）"
+  else
+    warn "新版本启动失败，正在回滚"
+    mv -f "$f.prev" "$f"
+    docker_start || die "升级失败，回到 $(image_tag "$cur") 后也没能启动，请检查配置和上面的日志"
+    die "升级失败，已回滚到 $(image_tag "$cur")"
+  fi
+}
+
+docker_rollback() {
+  local f="$DOCKER_DIR/compose.yaml" prev cur
+  [ -f "$f.prev" ] || die "没有可回滚的旧版本（ssr.sh docker upgrade 之后才会有 compose.yaml.prev）"
+  prev="$(compose_image "$f.prev")"; cur="$(compose_image "$f")"
+  docker image inspect "$prev" >/dev/null 2>&1 || docker pull -q "$prev" >/dev/null || die "无法获取旧镜像 $prev"
+  if ! docker_conf_test "$prev" "$SRV_CONF"; then
+    cat "$WORK/conftest.log" >&2 || true
+    die "旧镜像（$(image_tag "$prev")）不接受当前配置，没有回滚"
+  fi
+  # 交换 compose.yaml 与 compose.yaml.prev：再回滚一次就回到新版本
+  mv -f "$f" "$f.tmp"; mv -f "$f.prev" "$f"; mv -f "$f.tmp" "$f.prev"
+  docker_start || die "旧版本没能保持运行（可再执行一次 ssr.sh docker rollback 回到 $(image_tag "$cur")）"
+  info "Docker 服务端已回滚到 $(image_tag "$prev")"
+}
+
+docker_status() {
+  local f="$DOCKER_DIR/compose.yaml" net ports
+  echo "部署目录：$DOCKER_DIR"
+  echo "镜像：$(compose_image "$f")"
+  [ ! -f "$f.prev" ] || echo "上一版本：$(compose_image "$f.prev")（ssr.sh docker rollback）"
+  net="$(awk '/^networks:/ { n = 1; next } n && /^  [A-Za-z0-9]/ { sub(/:.*/, ""); sub(/^ +/, ""); print; exit }' "$f")"
+  ports="$(awk '/^[[:space:]]*ports:/ { p = 1; next } p && /- / { gsub(/[" -]/, ""); print; exit }' "$f")"
+  if [ -n "$net" ]; then echo "反代：加入 Docker 网络 $net，反代目标 http://$DOCKER_CTR:8080"
+  else echo "反代：映射到宿主机 ${ports%:8080}"; fi
+  echo "容器：$(state_zh "$(ctr_state)")"
+  docker inspect -f '加固：用户 {{.Config.User}}，只读根文件系统 {{.HostConfig.ReadonlyRootfs}}，去掉的权限 {{.HostConfig.CapDrop}}，{{.HostConfig.SecurityOpt}}，内存上限 {{.HostConfig.Memory}}，进程数上限 {{.HostConfig.PidsLimit}}' "$DOCKER_CTR" 2>/dev/null || true
+  docker ps -a --filter "name=^/${DOCKER_CTR}\$" --format '运行：{{.Status}}' || true
+}
+
+docker_logs() { # [-n N]
+  local n=""
+  if [ $# -gt 0 ]; then
+    [ "$1" = -n ] && [ $# -eq 2 ] && [[ "$2" =~ ^[0-9]+$ ]] || die "用法：ssr.sh docker logs [-n 行数]"
+    n="$2"
+  fi
+  if [ -n "$n" ]; then docker logs --tail "$n" "$DOCKER_CTR" 2>&1
+  else info "持续显示日志，按 Ctrl-C 退出"; docker logs -f --tail 30 "$DOCKER_CTR" 2>&1; fi
+}
+
+docker_uninstall() { # purge(0|1)
+  local bk ids
+  dc down --remove-orphans || true
+  if [ "$1" = 1 ]; then
+    bk="$(backup_dir)"
+    mv -f "$DOCKER_DIR" "$bk/docker"
+    rm -f "$DOCKER_DIR_FILE"
+    ids="$(docker image ls -q "$SSR_IMAGE" | sort -u)"
+    if [ -n "$ids" ]; then
+      # shellcheck disable=SC2086 # 镜像 ID 列表
+      docker image rm -f $ids >/dev/null || warn "部分镜像没能删除（docker image ls $SSR_IMAGE）"
+    fi
+    info "Docker 服务端已删除；部署目录（含配置和密码）已移到 $bk/docker（仅 root 可读，确认不需要后可删除）"
+  else
+    info "容器已删除；配置保留在 $DOCKER_DIR（ssr.sh docker up 可重新启动，加 --purge 一并移走）"
+  fi
+}
+
+docker_cmd() { # 子命令 参数...
+  local sub="${1:-}"; [ $# -eq 0 ] || shift
+  case "$sub" in
+    init|install) docker_init "$@"; return ;;
+    "") usage; die "请写明 docker 的子命令，例如 ssr.sh docker init" ;;
+  esac
+  use_docker_server
+  case "$sub" in
+    add-host|hosts|list-hosts|remove-host|del-host|edit|show-admin|admin) component_cmd server "$sub" "$@" ;;
+    status) need_installed docker; docker_status ;;
+    up) need_installed docker; docker_start || die "容器没能保持运行" ;;
+    down) need_installed docker; dc down --remove-orphans; info "容器已停止并删除（配置保留，ssr.sh docker up 可再次启动）" ;;
+    upgrade|rollback|restart|start|stop|logs|uninstall) multi_cmd "$sub" docker "$@" ;;
+    *) usage; die "未知命令：docker $sub" ;;
+  esac
 }
 
 # ----------------------------------------------------------------------------- 升级、回滚、卸载等
@@ -1192,52 +1736,72 @@ component_cmd() { # client|server 子命令 参数...
     client:test) client_test ;;
     server:install) server_install "$@" ;;
     server:migrate) server_migrate ;;
-    server:add-host) server_add_host "$@" ;;
-    server:hosts|server:list-hosts) server_hosts ;;
-    server:remove-host|server:del-host) server_remove_host "$@" ;;
-    server:edit) server_edit ;;
-    server:show-admin|server:admin) server_show_admin ;;
+    server:add-host) select_server_mode; server_add_host "$@" ;;
+    server:hosts|server:list-hosts) select_server_mode; server_hosts ;;
+    server:remove-host|server:del-host) select_server_mode; server_remove_host "$@" ;;
+    server:edit) select_server_mode; server_edit ;;
+    server:show-admin|server:admin) select_server_mode; server_show_admin ;;
     *:upgrade|*:rollback|*:restart|*:start|*:stop|*:logs|*:uninstall) multi_cmd "$sub" "$c" "$@" ;;
     *) usage; die "未知命令：$c $sub" ;;
   esac
 }
 
 # upgrade/rollback/restart/start/stop/logs/uninstall：可指定组件，否则作用于已安装的组件
-multi_cmd() { # 命令 [client|server] 参数...
-  local cmd="$1" comps=() explicit=0 purge=0 rest=() c q; shift
-  if [ $# -gt 0 ] && { [ "$1" = client ] || [ "$1" = server ]; }; then comps=("$1"); explicit=1; shift; fi
+multi_cmd() { # 命令 [client|server|docker] 参数...
+  local cmd="$1" comps=() explicit=0 purge=0 rest=() natives=() c q; shift
+  if [ $# -gt 0 ] && { [ "$1" = client ] || [ "$1" = server ] || [ "$1" = docker ]; }; then comps=("$1"); explicit=1; shift; fi
   for c in "$@"; do
     case "$c" in --purge) purge=1 ;; *) rest+=("$c") ;; esac
   done
   if [ "$explicit" = 0 ]; then
-    for c in client server; do if is_installed "$c"; then comps+=("$c"); fi; done
-    [ ${#comps[@]} -gt 0 ] || die "本机还没有安装 client 或 server"
+    for c in client server docker; do if is_installed "$c"; then comps+=("$c"); fi; done
+    [ ${#comps[@]} -gt 0 ] || die "本机还没有安装 client、server，也没有 Docker 部署的服务端"
   fi
+  for c in "${comps[@]}"; do if [ "$c" = docker ]; then use_docker_server; fi; done
   case "$cmd" in
     upgrade)
       [ ${#rest[@]} -eq 0 ] || die "未知参数：${rest[*]}"
-      for c in "${comps[@]}"; do component_upgrade "$c"; done ;;
+      for c in "${comps[@]}"; do
+        if [ "$c" = docker ]; then need_installed docker; docker_upgrade; else component_upgrade "$c"; fi
+      done ;;
     rollback)
       for c in "${comps[@]}"; do need_installed "$c"; done
       confirm "把 ${comps[*]} 回滚到上一个版本？" n || die "已取消"
-      for c in "${comps[@]}"; do component_rollback "$c"; done ;;
+      for c in "${comps[@]}"; do
+        if [ "$c" = docker ]; then docker_rollback; else component_rollback "$c"; fi
+      done ;;
     restart|start)
-      for c in "${comps[@]}"; do need_installed "$c"; start_unit "$c" || die "$c 没能保持运行"; done ;;
+      for c in "${comps[@]}"; do
+        need_installed "$c"
+        if [ "$c" = docker ]; then
+          if [ "$cmd" = restart ]; then dc restart >/dev/null 2>&1 || true; fi
+          docker_start || die "Docker 服务端没能保持运行"
+        else start_unit "$c" || die "$c 没能保持运行"; fi
+      done ;;
     stop)
-      for c in "${comps[@]}"; do systemctl stop "$(comp_unit "$c")"; info "$c 已停止"; done ;;
+      for c in "${comps[@]}"; do
+        if [ "$c" = docker ]; then need_installed docker; dc stop; else systemctl stop "$(comp_unit "$c")"; fi
+        info "$c 已停止"
+      done ;;
     logs)
-      component_logs "${comps[@]}" "${rest[@]}" ;;
+      if [ ${#comps[@]} -eq 1 ] && [ "${comps[0]}" = docker ]; then need_installed docker; docker_logs "${rest[@]}"; return; fi
+      for c in "${comps[@]}"; do if [ "$c" != docker ]; then natives+=("$c"); fi; done
+      if [ ${#natives[@]} -lt ${#comps[@]} ]; then info "Docker 服务端的日志请用：ssr.sh docker logs"; fi
+      component_logs "${natives[@]}" "${rest[@]}" ;;
     uninstall)
       [ ${#rest[@]} -eq 0 ] || die "未知参数：${rest[*]}"
       if [ "$explicit" = 0 ] && [ ${#comps[@]} -gt 1 ]; then
-        [ "$ASSUME_YES" != 1 ] || die "同时装有 client 和 server，请写明：ssr.sh -y uninstall client 或 server"
-        choose "卸载哪个" "client" "server" "两个都卸载"
-        case "$CHOICE" in 1) comps=(client) ;; 2) comps=(server) ;; esac
+        [ "$ASSUME_YES" != 1 ] || die "本机装有多个组件（${comps[*]}），请写明：ssr.sh -y uninstall client|server|docker"
+        choose "卸载哪个" "${comps[@]}" "全部"
+        if [ "$CHOICE" -le ${#comps[@]} ]; then comps=("${comps[CHOICE-1]}"); fi
       fi
+      for c in "${comps[@]}"; do need_installed "$c"; done
       q="卸载 ${comps[*]}"
       if [ "$purge" = 1 ]; then q+="，并把配置（含密码）移到 $BACKUP_ROOT"; fi
       confirm "$q？" n || die "已取消"
-      for c in "${comps[@]}"; do component_uninstall "$c" "$purge"; done ;;
+      for c in "${comps[@]}"; do
+        if [ "$c" = docker ]; then docker_uninstall "$purge"; else component_uninstall "$c" "$purge"; fi
+      done ;;
   esac
 }
 
@@ -1263,12 +1827,23 @@ show_status() { # [brief]
       want=""; [ -z "$lsums" ] || want="$(sha_in_sums "stat_$c" "$lsums")"
       if [ -z "$want" ]; then upd="无法判断是否最新"
       elif [ "$have" = "$want" ]; then upd="已是最新"
+      elif [ "$v" = "$ltag" ]; then upd="与 $ltag 当前的发布文件不同（该版本被重新构建过，ssr.sh upgrade 可更新）"
       else upd="可升级到 $ltag（ssr.sh upgrade）"; fi
       printf '  %-7s %-20s %-6s %s\n' "$c" "$v" "$(state_zh "$st")" "$upd"
     else
       printf '  %-7s 未安装\n' "$c"
     fi
   done
+  if docker_installed; then
+    v="$(image_tag "$(compose_image "$DOCKER_DIR/compose.yaml")")"
+    if command -v docker >/dev/null && st="$(docker inspect -f '{{.State.Status}}' "$DOCKER_CTR" 2>/dev/null)"; then st="$(state_zh "$st")"
+    elif [ "$(id -u)" -ne 0 ]; then st="需 root 查看"; else st="未创建"; fi
+    if [ -z "$ltag" ]; then upd="无法判断是否最新"
+    elif [ "$v" = "$ltag" ]; then upd="已是最新"
+    else upd="可升级到 $ltag（ssr.sh docker upgrade）"; fi
+    printf '  %-7s %-20s %-6s %s\n' docker "$v" "$st" "$upd"
+    [ -n "$brief" ] || printf '          部署目录 %s，容器 %s（详情：ssr.sh docker status）\n' "$DOCKER_DIR" "$DOCKER_CTR"
+  fi
   [ ! -f "$OLD_CLIENT_UNIT" ] || echo "  检测到上游客户端 $OLD_CLIENT_UNIT，可执行 ssr.sh client migrate"
   [ ! -f "$OLD_SERVER_UNIT" ] || echo "  检测到上游服务端 $OLD_SERVER_UNIT，可执行 ssr.sh server migrate"
   return 0
@@ -1280,6 +1855,7 @@ show_version() {
   for c in client server; do
     if [ -f "$BIN_DIR/stat_$c" ]; then echo "stat_$c：$(cat "$BIN_DIR/stat_$c.version" 2>/dev/null || echo '版本未知')"; fi
   done
+  if docker_installed; then echo "Docker 服务端：$(image_tag "$(compose_image "$DOCKER_DIR/compose.yaml")")（$DOCKER_DIR）"; fi
 }
 
 list_releases() {
@@ -1345,7 +1921,7 @@ choose_version() {
   fi
   export SSR_VERSION="$ANSWER"
   info "之后的安装和升级将使用 $SSR_VERSION"
-  if is_installed client || is_installed server; then
+  if is_installed client || is_installed server || is_installed docker; then
     if confirm "现在就把已安装的组件切换到 $SSR_VERSION？" y; then run_self upgrade; fi
   fi
 }
@@ -1369,7 +1945,11 @@ menu() {
  13) 选择安装版本                   17) 查看日志
  14) 回滚到上一版本                 18) 重启服务
  15) 查看详细状态                   19) 更新 ssr.sh 本身
- 16) 卸载                            0) 退出
+ 16) 卸载
+
+ Docker 服务端（7–11 在本机没有原生服务端时作用于容器）
+ 20) 用 Docker Compose 部署服务端   22) 查看容器日志
+ 21) 查看 Docker 部署详情            0) 退出
 EOF
     ask "请选择" ""; sel="$ANSWER"
     case "$sel" in
@@ -1392,6 +1972,9 @@ EOF
       17) run_self logs; continue ;;
       18) run_self restart ;;
       19) if bash "$SELF" self-update; then exec bash "$SELF"; fi ;;
+      20) run_self docker init ;;
+      21) run_self docker status ;;
+      22) run_self docker logs; continue ;;
       0|q|Q|exit) return 0 ;;
       "") continue ;;
       *) tty_print '没有这个选项：%s\n' "$sel"; continue ;;
@@ -1431,9 +2014,12 @@ main() {
     self-update) self_update; return 0 ;;
     status) need_systemd; detect_arch; check_repo; show_status; return 0 ;;
   esac
-  ensure_root; need_systemd; detect_arch; check_repo; mkwork
+  ensure_root
+  if [ "$cmd" != docker ]; then need_systemd; fi
+  detect_arch; check_repo; mkwork
   case "$cmd" in
     menu) menu ;;
+    docker) docker_cmd "$@" ;;
     client|server)
       [ $# -gt 0 ] || { usage; die "请写明 $cmd 的子命令，例如 ssr.sh $cmd install"; }
       component_cmd "$cmd" "$@" ;;

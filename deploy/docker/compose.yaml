@@ -1,0 +1,44 @@
+# ServerStatus-Rust 服务端（stat_server），放在 ~/docker/serverstatus/compose.yaml。
+# 用法见同目录的 README.md。ssr.sh docker init 生成的文件与此相同。
+#   ./config.toml  服务端配置，含 admin 密码和各主机密码：属组 65532、权限 640，不要提交到 git
+#   ./data/        工作目录，存放 stats.json（各主机月流量的基数），属主 65532、权限 700
+# 客户端上报地址：https://<你的域名>/report。gRPC 不对外。
+name: serverstatus
+
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  server:
+    # 固定到具体版本（可用版本见 https://github.com/l1ngth6/serverstatus-installer/releases ）。
+    # 不用 :latest：它每天跟随上游 master 自动构建，没有经过你的测试。
+    # 需要更严格时可以再固定 digest：…:v1.8.2-255ff33@sha256:<digest>
+    image: ghcr.io/l1ngth6/serverstatus-server:v1.8.2-255ff33
+    container_name: serverstatus
+    restart: unless-stopped
+    user: "65532:65532"
+    working_dir: /data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      TZ: Asia/Singapore # 改成你的时区
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - ./data:/data
+    labels:
+      # 不让 Watchtower 自动更新；升级时手动改上面的 tag
+      - "com.centurylinklabs.watchtower.enable=false"
+    networks:
+      - dockernetwork # 想与其他被反代的服务隔离时换成 safernet（下面也要改）
+    logging: *default-logging
+
+networks:
+  dockernetwork:
+    external: true

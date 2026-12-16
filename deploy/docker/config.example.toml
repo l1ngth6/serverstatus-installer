@@ -1,0 +1,36 @@
+# ServerStatus-Rust 服务端配置（Docker 部署用的最小示例）。
+# 复制为 ~/docker/serverstatus/config.toml，再用 README.md 里的命令把 __…__ 换成随机值。
+# 完整的配置项见上游：https://github.com/zdz/ServerStatus-Rust/blob/master/config.toml
+
+# 容器内的监听地址。不映射端口，只由 NPM 经 Docker 网络访问 http://serverstatus:8080
+http_addr = "0.0.0.0:8080"
+# gRPC 只在容器内监听，不对外（客户端走 HTTPS 的 /report）
+grpc_addr = "127.0.0.1:9394"
+grpc_tls = 0
+# 多久没有上报算离线（秒）
+offline_threshold = 30
+
+# 管理员账号，用于 /detail、/map 和管理接口。留空会每次启动随机生成并打印到日志，所以请填上
+admin_user = "admin"
+admin_pass = "__ADMIN_PASS__"
+jwt_secret = "__JWT_SECRET__"
+
+notify_interval = 30
+group_gc = 30
+
+# 每台主机一段 [[hosts]]。name 是客户端的 --user，password 用 openssl rand -hex 24 生成。
+# alias 是页面上的显示名；location 可写国家缩写（cn、us、sg…）或国旗 emoji。
+[[hosts]]
+name = "host1"
+password = "__HOST1_PASS__"
+alias = "host1"
+location = "sg"
+
+# 动态注册：客户端用 --gid g1 --alias 名字 上报，不必为每台主机写一段。
+# [[hosts_group]]
+# gid = "g1"
+# password = "<openssl rand -hex 24>"
+# location = "sg"
+
+# 通知（[tgbot]、[webhook]、[email] 等）按上游 config.toml 的格式加在后面。
+# 不要开启 [log]：它把事件写进容器里的文件，而容器的根文件系统是只读的。
