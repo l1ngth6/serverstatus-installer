@@ -11,6 +11,7 @@ jobs:
           persist-credentials: false
       - run: |
           bash -n ssr.sh
-          shellcheck -S warning ssr.sh ci/*.sh tests/*.sh
+          bash -n ssr-client.sh
+          shellcheck -S warning ssr.sh ssr-client.sh ci/*.sh tests/*.sh
           docker compose -f deploy/docker/compose.yaml config --quiet
       - run: docker run --rm --network none -v "$PWD:/review:ro" ubuntu:24.04 bash /review/tests/installer.sh

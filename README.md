@@ -1,8 +1,56 @@
 # serverstatus-installer
 
-为 [zdz/ServerStatus-Rust](https://github.com/zdz/ServerStatus-Rust) 提供的**自建构建 + 加固安装脚本**。本仓库每天检查上游 master，在临时副本上打补丁、编译和测试。安装脚本 `ssr.sh` 支持一次性指定版本，也支持在机器上长期固定版本。
+为 [zdz/ServerStatus-Rust](https://github.com/zdz/ServerStatus-Rust) 提供的**自建构建 + 加固安装脚本**。本仓库每天检查上游 master，在临时副本上打补丁、编译和测试。客户端可单独下载 [`ssr-client.sh`](ssr-client.sh)，全功能管理使用 [`ssr.sh`](ssr.sh)。两个脚本共用客户端配置和 systemd 服务。
 
-## 快速开始
+## 快速开始 · 独立客户端
+
+服务端可以按 [Docker Compose 手动部署指南](deploy/docker/README.md) 管理。先在服务端的 `config.toml` 中配置主机并重启服务端。以下命令只在被监控的 VPS 上运行，需要 Linux（x86_64 或 ARM64）、systemd、Bash、curl 和 CA 证书。普通用户会自动通过 sudo 提权。
+
+**首次安装**，一行下载、保存并运行脚本：
+
+```bash
+curl --proto '=https' -fsSLo ssr-client.sh https://raw.githubusercontent.com/l1ngth6/serverstatus-installer/main/ssr-client.sh && bash ssr-client.sh
+```
+
+在脚本提示后粘贴一行，替换示例中的主机名、主机密码和域名。使用服务端 `hosts` 中对应的 `name` 和 `password`，不要填管理员密码。
+
+```text
+请输入连接信息（https://hk1:password@status.example.com，输入可见）：
+> https://hk1:password@status.example.com
+```
+
+- 省略协议时默认 HTTPS，HTTP(S) 会补全 `/report`。脚本先测试认证，成功后下载、校验并启动客户端，设置开机自启。认证失败不会覆盖已有配置。
+- 输入会在终端回显，可能留在滚动记录中。脚本不会把完整连接串写入服务文件。密码与地址分开保存在 `/etc/serverstatus/client.env`（root，0600）。密码含 `@`、`/` 或空格时用下方的 `--pass-file`，单引号、反斜杠和换行不支持。
+- 也可输入 `grpcs://hk1:password@status.example.com:9394`，需服务端开放对应端口。gRPC 不做认证预检，请查看日志确认。HTTP 和 `grpc://` 会明文传输密码。
+
+**后续管理**，在保存脚本的目录运行 `bash ssr-client.sh` 打开菜单，也可以直接执行命令。已经用 `ssr.sh client install` 安装的机器无需重装。
+
+```bash
+bash ssr-client.sh restart        # 直接重启，不进入菜单
+bash ssr-client.sh status         # 查看本机状态、主机名和版本
+bash ssr-client.sh start          # 启动
+bash ssr-client.sh stop           # 停止
+bash ssr-client.sh logs -n 50     # 最近 50 行，省略 -n 50 则持续跟踪
+bash ssr-client.sh config         # 重新粘贴连接信息
+bash ssr-client.sh test           # 测试 HTTP(S) 认证
+bash ssr-client.sh upgrade        # 更新客户端二进制，失败时恢复原版本
+bash ssr-client.sh rollback       # 回到上一次升级前的版本
+bash ssr-client.sh uninstall      # 默认保留配置，--purge 将配置移到备份目录
+bash ssr-client.sh help           # 完整用法
+```
+
+**可选用法**，批量安装可从密码文件读取，或用 `--pass-file -` 从标准输入读取。修改配置时只需提供要改的选项。
+
+```bash
+bash ssr-client.sh install --addr status.example.com --user hk1 --pass-file /root/hk1.pass
+bash ssr-client.sh config --addr https://new.example.com
+bash ssr-client.sh config --extra "-n --vnstat-mr 15"  # 已配置 vnStat 时使用，--extra "" 清空
+bash ssr-client.sh migrate         # 从上游 stat_client.service 迁移
+```
+
+安装、迁移和升级支持 `--version TAG` 及 `/etc/serverstatus/version.pin`。安装、迁移或修改时只有显式传入 `--skip-probe` 才会跳过 HTTP(S) 预检。只在确认可离线配置时使用。
+
+## 全功能脚本 ssr.sh 快速开始
 
 ```bash
 curl --proto '=https' -fsSLo ssr.sh https://raw.githubusercontent.com/l1ngth6/serverstatus-installer/main/ssr.sh
