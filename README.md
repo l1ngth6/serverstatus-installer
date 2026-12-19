@@ -1,6 +1,6 @@
 # serverstatus-installer
 
-为 [zdz/ServerStatus-Rust](https://github.com/zdz/ServerStatus-Rust) 提供的**自建构建 + 加固安装脚本**。不 fork 上游代码：本仓库只有构建 workflow（每天自动构建上游 master 的新提交）和安装脚本 `ssr.sh`（默认装最新版，也可指定版本）。
+为 [zdz/ServerStatus-Rust](https://github.com/zdz/ServerStatus-Rust) 提供的**自建构建 + 加固安装脚本**。本仓库每天检查上游 master，在临时副本上打补丁、编译和测试。安装脚本 `ssr.sh` 支持一次性指定版本，也支持在机器上长期固定版本。
 
 ## 快速开始
 
@@ -34,7 +34,7 @@ bash ssr.sh client install            # 逐项询问上报地址、主机名、�
 bash ssr.sh client install --addr https://status.example.com/report --user hk1
 ```
 
-安装前会先向服务端做一次连接测试（只验证账号密码，不写入数据），不通过会提示确认。
+HTTP/HTTPS 安装、修改和迁移前会用 curl 测试认证，不写入监控数据。测试失败会中止，`-y` 也不会覆盖配置。确实需要离线配置时可显式加 `--skip-probe`，恢复连接后用 `bash ssr.sh client test` 复查。
 
 **3. 已经用上游 status.sh 装过的机器**
 
@@ -43,7 +43,17 @@ bash ssr.sh client migrate            # 沿用旧 unit 里的地址和密码
 bash ssr.sh server migrate            # 沿用 /opt/ServerStatus 下的 config.toml
 ```
 
-旧 unit 会备份到 `/var/backups/serverstatus/<时间>/`，新服务起不来会自动恢复旧服务。`/opt/ServerStatus` 保持原样，确认没问题后再手动删除。
+原生服务端迁移会在停掉旧服务后复制 `/opt/ServerStatus/stats.json`（若存在），保留月流量基数。目标已有的统计文件会先备份，新服务启动失败时还原。旧 unit 会备份到 `/var/backups/serverstatus/<时间>/`，新服务起不来会自动恢复旧服务。`/opt/ServerStatus` 保持原样，确认没问题后再手动删除。
+
+### 批量部署时固定版本
+
+先在测试机上验证目标版本。要让一台机器的安装、迁移和升级都使用该版本，在这台机器上写入一个已发布的 tag。以下示例在安装后将本机已验证的原生服务端版本固定下来。
+
+```bash
+sudo install -m 0644 /opt/serverstatus/bin/stat_server.version /etc/serverstatus/version.pin
+```
+
+也可以手动将 tag 写入 `/etc/serverstatus/version.pin`，文件中只写一行。优先级从高到低为 `--version TAG`、`SSR_VERSION`、版本文件、`latest`。临时指定版本不会改写版本文件。移走该文件即可解除固定。Docker 也遵循相同规则，运行中的容器仍固定到镜像 digest。
 
 ## Docker Compose 部署服务端（NPM + Cloudflare）
 
@@ -71,7 +81,7 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 4. 用与正式运行相同的限制先检查一遍配置，通过后启动；
 5. 打印 NPM 和 Cloudflare 的设置。
 
-用 `--from` 导入的配置，只会改监听方式：`http_addr` 改为容器内的 0.0.0.0:8080，gRPC 只在容器内监听。原来用 `grpc://` 上报的客户端，需要改为 `https://域名/report`。
+导入会在配置校验通过后复制来源目录下的 `stats.json`，也识别原生安装和上游脚本的工作目录。目标已有 `data/stats.json` 时会停止，请保留原数据并改用空目录。用 `--from` 导入的配置，只会改监听方式：`http_addr` 改为容器内的 0.0.0.0:8080，gRPC 只在容器内监听。原来用 `grpc://` 上报的客户端，需要改为 `https://域名/report`。
 
 **手动部署**：见 [deploy/docker/README.md](deploy/docker/README.md)。那里有 compose.yaml、示例配置、NPM 和 Cloudflare 的设置（包括 Bot Fight Mode 可能拦截 `/report` 的问题）、从 aaPanel 迁移的步骤和检查清单。目录结构与脚本生成的相同，两种方式可以混用。
 
@@ -101,7 +111,7 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 | `ssr.sh` | 打开交互菜单（需要终端） | `bash ssr.sh` |
 | `ssr.sh status` | 安装情况、服务状态、是否有新版本（按 SHA-256 比较） | `bash ssr.sh status` |
 | `ssr.sh upgrade` | 升级已安装的组件；已是目标版本时不做任何事 | `bash ssr.sh upgrade` |
-| `ssr.sh --version TAG upgrade` | 切换到指定版本（也可用来降级） | `bash ssr.sh --version v1.8.2-255ff33 upgrade` |
+| `ssr.sh --version TAG upgrade` | 切换到指定版本（也可用来降级） | `bash ssr.sh --version v1.8.2-255ff33-r2 upgrade` |
 | `ssr.sh rollback` | 回到上一次升级前的二进制 | `bash ssr.sh -y rollback client` |
 | `ssr.sh restart` / `start` / `stop` | 重启、启动、停止服务 | `bash ssr.sh restart server` |
 | `ssr.sh logs [-n 行数]` | 看日志；不带 `-n` 时持续跟踪（Ctrl-C 退出） | `bash ssr.sh logs client -n 50` |
@@ -118,6 +128,7 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 | `client install --addr URL --user 名字` | 用 `[[hosts]]` 里的主机名和密码 | `bash ssr.sh client install --addr https://status.example.com/report --user hk1` |
 | `client install --addr URL --gid 分组 --alias 别名` | 用 `[[hosts_group]]` 分组自动注册 | `bash ssr.sh client install --addr https://status.example.com/report --gid g1 --alias hk1` |
 | `--pass-file 文件` / `--pass-file -` | 从文件或标准输入读密码（批量部署用，密码不出现在命令行） | `printf '%s\n' "$PW" \| ssh hk1 'sudo bash ssr.sh client install --addr https://status.example.com/report --user hk1 --pass-file -'` |
+| `--skip-probe` | 安装、迁移或修改时跳过 HTTP 预检，适合离线配置 | `bash ssr.sh client migrate --skip-probe` |
 | `--extra "参数"` | 额外的 stat_client 参数 | `--extra "-n --vnstat-mr 1"` |
 | `client reconfig` | 修改配置，只改给出的项；不带参数时逐项询问（回车保留原值） | `bash ssr.sh client reconfig --addr https://status.example.com/report` |
 | `client test` | 测试当前配置能否通过服务端认证 | `bash ssr.sh client test` |
@@ -128,7 +139,7 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 | 命令 | 作用 | 示例 |
 |---|---|---|
 | `server install [--http 地址:端口] [--grpc 地址:端口]` | 安装服务端；在终端里会询问监听地址 | `bash ssr.sh server install` |
-| `server add-host [名字] [--alias 别名] [--location 位置]` | 新增主机并打印密码；不写名字时逐项询问 | `bash ssr.sh server add-host hk1 --location hk` |
+| `server add-host [名字] [--alias 别名] [--location 位置]` | 新增主机并打印密码，名称不允许冒号，点号按字面匹配。不写名字时逐项询问 | `bash ssr.sh server add-host hk1 --location hk` |
 | `server hosts` | 列出主机和分组（不显示密码） | `bash ssr.sh server hosts` |
 | `server remove-host 名字` | 删除用 add-host 添加的主机 | `bash ssr.sh server remove-host hk1` |
 | `server edit` | 用 `$EDITOR`（默认 nano/vi）修改配置；保存后先检查，失败可重新编辑或放弃，重启失败自动还原 | `bash ssr.sh server edit` |
@@ -153,7 +164,7 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 
 | 变量 | 作用 |
 |---|---|
-| `SSR_VERSION` | 同 `--version`，默认 `latest` |
+| `SSR_VERSION` | 同 `--version`，未设置时读取 `/etc/serverstatus/version.pin`，再回退到 `latest` |
 | `SSR_MIRROR` | 二进制下载镜像前缀，如 `https://gh-proxy.com/`。SHA256SUMS 仍直接从 github.com 获取，镜像无法替换二进制 |
 | `SSR_ATTEST` | `auto`（默认，有已登录的 gh 时校验构建证明）/ `1`（必须校验）/ `0`（不校验） |
 | `SSR_PASS` | 客户端密码。只在以 root 直接运行时有效；普通用户请用 `--pass-file -` |
@@ -189,19 +200,20 @@ bash ssr.sh docker add-host hk1 --location hk             # 之后的管理命�
 ## 工作方式
 
 ```
-zdz/ServerStatus-Rust master ──每天检查──▶ build.yml ──▶ Release v<版本>-<短SHA>
+zdz/ServerStatus-Rust master ──每天检查──▶ build.yml ──▶ Release v<版本>-<短SHA>-r<构建修订号>
                                                        ├ stat_{server,client}-{x86_64,aarch64}-unknown-linux-musl
                                                        ├ SHA256SUMS、RELEASE（tag、上游 commit、构建补丁）
                                                        └ GitHub 构建证明（attestation）
 
-ssr.sh ──▶ 默认安装 latest，或用 --version v1.8.2-255ff33 指定版本
+ssr.sh ──▶ 按 --version、SSR_VERSION、version.pin 或 latest 选择版本
        ──▶ SHA256SUMS 始终直接从 github.com 获取，二进制必须与之一致
        ──▶ 机器上有已登录的 gh 时，额外校验构建证明（SSR_ATTEST=1 表示必须校验）
 ```
 
-- 上游 master 出现新提交后，最迟一天内会生成新的 Release。也可以在 Actions 页面手动 Run workflow，指定任意上游分支、tag 或 SHA。
+- 定时任务每天检查上游。Release 已发布但 GHCR 缺少相应镜像时，下一次检查同一提交会校验 Release 的构建证明和文件哈希，单独补建镜像。也可以在 Actions 页面手动 Run workflow，指定任意上游分支、tag 或 SHA。
 - 不会自动更新任何机器：只有在机器上执行 `install` 或 `upgrade` 时才会安装新版本，出问题可以用 `rollback` 回到上一版。**批量部署时建议用 `--version` 固定成在测试机上验证过的版本。**
-- 构建时只打一个补丁：上游 09c1781（2026-01-29）把 jsonwebtoken 升到 10，却没有启用加密后端，导致任何带格式正确 Bearer token 的 `/api/admin/*` 请求都会让 stat_server 崩溃（无需凭据）。workflow 为 jsonwebtoken 启用 `aws_lc_rs`（Cargo.lock 只允许多出 untrusted 0.7.1 一个 crate）；上游修好后补丁会自动跳过。已打的补丁写在 Release 的 RELEASE 文件里。
+- 从 `-r2` 开始，构建脚本保留 jsonwebtoken 的 `aws_lc_rs` 修复，显式初始化 Rustls，给普通 gRPC TLS 客户端加载系统 CA，移除启动和调试日志中的明文凭据。补丁位于 [ci/](ci/)，具体清单写入 Release 的 `RELEASE`。补丁无法匹配上游源码时构建会停止。
+- 每种架构都要通过实际的 gRPC TLS 和 mTLS 上报测试，才会发布。构建修订号独立于上游提交，旧版二进制不会随安装脚本更新。使用原生 gRPC TLS 前请先确认对应修复版已发布并升级两端。
 - 构建产物是静态 musl 二进制，不使用 UPX，并在 x86_64 和 aarch64 原生 runner 上分别构建。
 - 公开仓库连续 60 天没有提交时，GitHub 会自动停用定时任务。需要时去 Actions 页面重新启用即可。
 
@@ -225,8 +237,19 @@ ssr.sh ──▶ 默认安装 latest，或用 --version v1.8.2-255ff33 指定版
 - 客户端启动时会解析 CT/CM/CU 探测域名。DNS 失败时上游代码会直接 panic，由 systemd 每 5 秒自动重启。
 - 客户端需要系统 CA 证书（`ca-certificates`），即使上报地址是 http。
 - 开启 vnstat（`-n`）时，客户端需要以只读方式访问 `/var/lib/vnstat`；如果 vnstat 使用 WAL 模式，可能需要额外放开权限（未测试）。
-- 服务端每次启动都会把 admin 密码打印到日志（上游行为，journal 或 `docker logs` 里都能看到）；留空时则每次随机生成。
+- 旧构建可能已将 admin 密码写入日志，升级后建议更换密码。新构建不会输出管理密码，导入配置时请填好 `admin_pass` 和 `jwt_secret`。留空时上游会在每次启动时随机生成，无法从日志找回。
 - Docker 部署只经反代提供 HTTP 上报，不发布 gRPC。
 - 服务端没有处理 SIGHUP，所以改配置后需要 restart（`server edit`、`add-host`、`remove-host` 会自动重启）。
 - `server add-host` / `remove-host` 只处理 `[[hosts]]` 表写法；上游示例那种内联 `hosts = [...]` 请用 `server edit` 修改。
-- `client test` 只能测试 http/https 地址；gRPC 地址会跳过连接测试。
+- `client test` 只能测试 http/https 地址；gRPC 地址在安装和迁移时跳过预检，单独执行 `client test` 会返回不支持。
+
+## 本地回归测试
+
+在仓库根目录运行以下命令。脚本测试用临时目录模拟系统服务、下载和认证，不会访问实际服务器。
+
+```bash
+shellcheck -S warning ssr.sh ci/*.sh tests/*.sh
+docker run --rm --network none -v "$PWD:/review:ro" ubuntu:24.04 bash /review/tests/installer.sh
+```
+
+另可在 Linux 上运行 `bash tests/tls.sh /path/to/stat_server /path/to/stat_client` 测试实际二进制。需要 openssl、curl 以及空闲的本机端口 18080 和 19394。

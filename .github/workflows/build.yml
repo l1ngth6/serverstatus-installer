@@ -1,7 +1,7 @@
 # Follows zdz/ServerStatus-Rust: every day, if upstream master has a commit with no release here yet,
 # build it for x86_64 and aarch64 (static musl, no UPX) and publish a GitHub Release with
 # SHA256SUMS, a RELEASE file (tag + upstream commit) and a build-provenance attestation.
-# Release tags look like v1.8.2-255ff33 (upstream crate version + upstream short SHA).
+# Release tags look like v1.8.2-255ff33-r2 (crate version + short SHA + installer build revision).
 #
 # Manual run: Actions > build > Run workflow; optionally give an upstream ref (branch, tag or SHA).
 name: build
@@ -29,6 +29,7 @@ concurrency:
 env:
   UPSTREAM_REPO: zdz/ServerStatus-Rust
   RUST_TOOLCHAIN: "1.97.0" # upstream needs >= 1.94
+  BUILD_REVISION: "2"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -40,6 +41,7 @@ jobs:
       commit: ${{ steps.up.outputs.commit }}
       tag: ${{ steps.up.outputs.tag }}
       build: ${{ steps.up.outputs.build }}
+      image: ${{ steps.up.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,11 +58,21 @@ jobs:
           commit="$(git -C upstream rev-parse HEAD)"
           version="$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' upstream/server/Cargo.toml | head -1)"
           [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::cannot read upstream version"; exit 1; }
-          tag="v${version}-${commit:0:7}"
+          tag="v${version}-${commit:0:7}-r${BUILD_REVISION}"
           build=true
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != true ]; then build=false; fi
-          echo "commit=$commit tag=$tag build=$build"
-          { echo "commit=$commit"; echo "tag=$tag"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+          image=true
+          if [ "$FORCE" != true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/serverstatus-server:$tag"
+            if docker manifest inspect "$ref" >/dev/null 2>manifest.err; then
+              image=false
+            elif ! grep -Eiq 'manifest unknown|no such manifest|not found|manifest_unknown' manifest.err; then
+              cat manifest.err >&2
+              exit 1
+            fi
+          fi
+          echo "commit=$commit tag=$tag build=$build image=$image"
+          { echo "commit=$commit"; echo "tag=$tag"; echo "build=$build"; echo "image=$image"; } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -101,33 +113,16 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc -V
 
-      # Upstream 09c1781 (2026-01-29) moved to jsonwebtoken 10 without picking a crypto backend, so every
-      # JWT sign/verify panics: any request to /api/admin/* with a well-formed Bearer token (no valid
-      # credentials needed) aborts stat_server. Enable jsonwebtoken's aws_lc_rs backend: aws-lc-rs is
-      # already in Cargo.lock (via rustls); the only crate the lock may gain is listed in ALLOWED_NEW
-      # (with its crates.io checksum). Anything else fails the build.
-      # Skipped automatically once upstream declares the dependency differently.
-      - name: Patch jsonwebtoken crypto backend
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: installer
+          persist-credentials: false
+
+      - name: Apply and verify installer patches
         working-directory: upstream
         run: |
-          ALLOWED_NEW="untrusted 0.7.1"
-          pkgs() { awk '/^name = /{n=$3} /^version = /{v=$3; gsub(/"/,"",n); gsub(/"/,"",v); print n" "v}' Cargo.lock | sort -u; }
-          if grep -qE '^jsonwebtoken = "10\.[^"]*"$' server/Cargo.toml; then
-            sed -i -E 's/^jsonwebtoken = "(10\.[^"]*)"$/jsonwebtoken = { version = "\1", features = ["aws_lc_rs"] }/' server/Cargo.toml
-            pkgs > /tmp/pkgs.before
-            cargo metadata --format-version 1 >/dev/null
-            pkgs > /tmp/pkgs.after
-            git diff -- server/Cargo.toml Cargo.lock
-            removed="$(comm -23 /tmp/pkgs.before /tmp/pkgs.after)"
-            added="$(comm -13 /tmp/pkgs.before /tmp/pkgs.after | grep -vxF "$ALLOWED_NEW" || true)"
-            if [ -n "$removed$added" ]; then
-              echo "::error::unexpected Cargo.lock change. removed: [$removed] added: [$added]"; exit 1
-            fi
-            echo "jsonwebtoken-aws_lc_rs" > ../PATCHES
-          else
-            echo "jsonwebtoken line changed upstream; patch not applied"
-            : > ../PATCHES
-          fi
+          bash ../installer/ci/patch.sh
+          git diff -- server client Cargo.lock
 
       - name: Build
         working-directory: upstream
@@ -147,6 +142,9 @@ jobs:
             cp "$src" "dist/$b-$TARGET"
           done
           cp PATCHES dist/PATCHES
+
+      - name: Verify TLS, mTLS and credential logging
+        run: bash installer/tests/tls.sh "dist/stat_server-$TARGET" "dist/stat_client-$TARGET"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -192,6 +190,7 @@ jobs:
           TAG: ${{ needs.check.outputs.tag }}
           COMMIT: ${{ needs.check.outputs.commit }}
           UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          FORCE: ${{ inputs.force || false }}
         run: |
           {
             echo "Built from [${UPSTREAM_REPO}@${COMMIT:0:12}](https://github.com/${UPSTREAM_REPO}/commit/${COMMIT}) with Rust ${RUST_TOOLCHAIN}. Static musl, not UPX-packed."
@@ -205,6 +204,7 @@ jobs:
             echo "Verify: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`"
           } > notes.md
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            [ "$FORCE" = true ] || { echo "::error::Release already exists. Refusing to replace it."; exit 1; }
             gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
           fi
           latest=true
@@ -220,6 +220,10 @@ jobs:
   # build-provenance attestation stored next to it in the registry.
   image:
     needs: [check, publish]
+    if: >-
+      !cancelled() && needs.check.result == 'success' && needs.check.outputs.image == 'true' &&
+      (needs.publish.result == 'success' ||
+       (needs.check.outputs.build == 'false' && needs.publish.result == 'skipped'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -233,11 +237,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
+      # The image always comes from the signed Release, even on a later retry.
+      - name: Download and verify published binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'stat_*' --pattern SHA256SUMS
+          cd dist
+          gh attestation verify SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml"
+          sha256sum -c --strict SHA256SUMS
+          for arch in x86_64 aarch64; do
+            sha256sum "stat_server-$arch-unknown-linux-musl" | grep -Fx -f - SHA256SUMS
+          done
 
       - name: Build context
         run: |

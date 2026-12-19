@@ -17,6 +17,8 @@
 
 ## 部署
 
+示例使用 `v1.8.2-255ff33-r2`。部署前请确认目标 tag 已在 GHCR 发布，或将示例中的版本替换成已验证的修复版。
+
 ```bash
 mkdir -p ~/docker/serverstatus/data && cd ~/docker/serverstatus
 base=https://raw.githubusercontent.com/l1ngth6/serverstatus-installer/main/deploy/docker
@@ -34,7 +36,7 @@ sudo chown 65532:65532 data && sudo chmod 700 data
 docker compose up -d && docker compose logs     # 即 dc up && dc logs
 ```
 
-日志里出现 `listening on http://0.0.0.0:8080` 就说明已经启动了。注意：上游每次启动都会把 admin 密码打印到日志里，能执行 `docker logs` 的人都能看到。还可以从宿主机直接测一下：
+日志里出现 `listening on http://0.0.0.0:8080` 就说明已经启动了。从 `-r2` 构建开始，服务端不再打印 admin 密码。请在配置中设置固定的随机密码。旧版日志可能留有旧密码，升级后建议更换。还可以从宿主机直接测一下：
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' "http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' serverstatus):8080/"   # 200
@@ -44,7 +46,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "http://$(docker inspect -f '{{range .N
 
 ```bash
 docker run --rm --network none --read-only --user 65532:65532 -v "$PWD/config.toml:/config/config.toml:ro" \
-  ghcr.io/l1ngth6/serverstatus-server:v1.8.2-255ff33 -t -c /config/config.toml
+  ghcr.io/l1ngth6/serverstatus-server:v1.8.2-255ff33-r2 -t -c /config/config.toml
 ```
 
 ### 凭据为什么放在 config.toml，而不是 .env
@@ -129,6 +131,8 @@ sudo bash ssr.sh client reconfig --addr https://status.example.com/report
 ```bash
 sudo bash ssr.sh docker init --from /旧/config.toml --network dockernetwork
 ```
+
+脚本先校验配置，之后才复制流量基数。目标目录已有 `data/stats.json` 或 `data` 为符号链接时会拒绝导入，请使用新的空目录。
 
 ## 升级与回滚
 

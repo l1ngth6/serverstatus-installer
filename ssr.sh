@@ -18,11 +18,16 @@ set -Eeuo pipefail
 umask 077
 shopt -s inherit_errexit 2>/dev/null || true
 
-SSR_SCRIPT_VERSION=2026.12.16
+SSR_SCRIPT_VERSION=2026.12.19
 
 # 存放二进制 Release 的仓库（由该仓库的 .github/workflows/build.yml 构建）
 SSR_REPO="${SSR_REPO:-l1ngth6/serverstatus-installer}"
 # 要安装的版本："latest" 或具体 tag（如 v1.8.2-255ff33），也可用 --version 指定
+VERSION_PIN=/etc/serverstatus/version.pin
+if [ -z "${SSR_VERSION:-}" ] && [ -f "$VERSION_PIN" ]; then
+  SSR_VERSION="$(cat "$VERSION_PIN")" || { echo "无法读取 $VERSION_PIN" >&2; exit 1; }
+  [ -n "$SSR_VERSION" ] || { echo "$VERSION_PIN 不能为空" >&2; exit 1; }
+fi
 SSR_VERSION="${SSR_VERSION:-latest}"
 # 用 gh 校验构建证明：auto（装了 gh 且已登录时校验）、1（必须校验）、0（不校验）
 SSR_ATTEST="${SSR_ATTEST:-auto}"
@@ -105,10 +110,11 @@ ssr.sh $SSR_SCRIPT_VERSION：ServerStatus-Rust 安装与管理（二进制来自
                   [--pass-file 文件|-] [--extra "stat_client 参数"]
                                 安装客户端。密码可交互输入、--pass-file 文件、
                                 --pass-file -（从标准输入读）或环境变量 SSR_PASS
-  client migrate                接管上游 status.sh 安装的客户端（沿用原地址和密码）
+  client migrate [--skip-probe] 接管上游 status.sh 安装的客户端（沿用原地址和密码）
   client reconfig [同 install 的参数]
                                 修改客户端配置，只改给出的项；不带参数时逐项询问
-  client test                   测试当前配置能否通过服务端认证
+  --skip-probe                  仅 install/migrate/reconfig 可用，明确跳过 HTTP 认证测试
+  client test                   测试当前 HTTP 配置能否通过服务端认证
   client upgrade | rollback | restart | start | stop | logs | uninstall [--purge]
 
 服务端
@@ -144,11 +150,11 @@ Docker 服务端（Docker Compose，适合放在 Nginx Proxy Manager / Cloudflar
   help                          显示本帮助
 
 全局选项（可放在任意位置）
-  -y, --yes                     跳过确认（用于批量、非交互操作）
+  -y, --yes                     跳过确认，不跳过连接测试
   --version TAG                 安装或升级到指定版本，默认 latest
 
 环境变量
-  SSR_VERSION   同 --version
+  SSR_VERSION   同 --version，优先级高于 /etc/serverstatus/version.pin
   SSR_MIRROR    二进制下载镜像前缀（须为 https://），校验和仍直接从 github.com 获取
   SSR_ATTEST    auto | 1 | 0：是否用 gh 校验构建证明（默认 auto）
   SSR_PASS      客户端密码（不会通过 sudo 传递，建议用 --pass-file -）
@@ -396,10 +402,8 @@ wait_active() { # $1 unit
 }
 
 backup_dir() {
-  local d
-  d="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
-  install -d -m 0700 "$BACKUP_ROOT" "$d"
-  printf '%s' "$d"
+  install -d -m 0700 "$BACKUP_ROOT"
+  mktemp -d "$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S).XXXXXXXX"
 }
 
 state_zh() {
@@ -530,9 +534,9 @@ EOF
 
 start_unit() { # $1 client|server
   local unit lines=20; unit="$(comp_unit "$1")"; [ "$1" = client ] || lines=30
-  systemctl daemon-reload
-  systemctl enable --quiet "$unit"
-  systemctl restart "$unit"
+  systemctl daemon-reload || return 1
+  systemctl enable --quiet "$unit" || return 1
+  systemctl restart "$unit" || return 1
   if wait_active "$unit"; then info "$1 已启动（$unit）"
   else
     journalctl -u "$unit" -n "$lines" --no-pager >&2 || true
@@ -603,10 +607,10 @@ read_password() { # $1 密码文件或 "" -> PASS
 
 # 用服务端的 /report 测试地址和账号密码：发送一个 text/plain 请求，
 # 认证通过时服务端返回 415（不会写入任何数据），认证失败返回 401。
-probe_report() { # addr user gid pass；返回 0 表示通过（或无法测试）
+probe_report() { # addr user gid pass；只在 HTTP 认证通过时返回 0
   local addr="$1" user="$2" gid="$3" pass="$4" mode=single code
-  case "$addr" in grpc*://*) info "gRPC 地址无法预先测试，跳过连接测试"; return 0 ;; esac
-  command -v curl >/dev/null || { warn "没有 curl，跳过连接测试"; return 0; }
+  case "$addr" in grpc*://*) warn "client test 仅支持 HTTP/HTTPS"; return 1 ;; esac
+  command -v curl >/dev/null || { warn "HTTP 连接测试需要 curl"; return 1; }
   if [ -n "$gid" ]; then mode=group; user="$gid"; fi
   mkwork
   code="$(printf 'user = "%s:%s"\n' "${user//\"/\\\"}" "${pass//\"/\\\"}" \
@@ -622,11 +626,25 @@ probe_report() { # addr user gid pass；返回 0 表示通过（或无法测试�
   return 1
 }
 
+# -y 只代替交互确认，不能把失效的凭据当作有效配置。
+SKIP_PROBE=0
+check_client_connection() {
+  local addr="$1" identity="${3:-$2}"
+  validate_addr "$addr" || die "地址格式不对"
+  check_env_value 用户名或分组 "$identity"
+  check_env_value 密码 "$4"
+  case "$addr" in grpc*://*) info "gRPC 地址不支持预检，跳过连接测试"; return 0 ;; esac
+  [[ "$identity" != *:* ]] || die "HTTP 用户名或分组不能包含冒号"
+  if [ "$SKIP_PROBE" = 1 ]; then warn "已明确跳过连接测试"; return 0; fi
+  probe_report "$@" || die "连接测试失败，未应用更改。确认需要离线配置时请显式使用 --skip-probe"
+}
+
 # 解析客户端参数到 O_*；O_SET_* 标记给出了哪些
 parse_client_opts() {
   O_ADDR=""; O_USER=""; O_GID=""; O_ALIAS=""; O_PF=""; O_EXTRA=""
   O_SET_ADDR=0; O_SET_USER=0; O_SET_GID=0; O_SET_ALIAS=0; O_SET_PF=0; O_SET_EXTRA=0
   while [ $# -gt 0 ]; do
+    if [ "$1" = --skip-probe ]; then SKIP_PROBE=1; shift; continue; fi
     [ $# -ge 2 ] || die "$1 后面缺少值"
     case "$1" in
       --addr|-a) O_ADDR="$2"; O_SET_ADDR=1 ;;
@@ -688,8 +706,7 @@ client_install() {
     if tty_ok && [ "$ASSUME_YES" != 1 ] && confirm "改为迁移它（沿用原地址和密码）？" y; then client_migrate; return; fi
   fi
 
-  if [ -z "$addr" ]; then ask_addr ""; addr="$ANSWER"; asked=1
-  else validate_addr "$addr" || die "地址格式不对"; fi
+  if [ -z "$addr" ]; then ask_addr ""; addr="$ANSWER"; asked=1; fi
   if [ -z "$user" ] && [ -z "$gid" ]; then
     ask_identity user "" ""; user="$I_USER"; gid="$I_GID"; alias="$I_ALIAS"; asked=1
   elif [ -n "$gid" ] && [ -z "$alias" ]; then
@@ -704,9 +721,7 @@ client_install() {
     print_client_summary "$addr" "$user" "$gid" "$alias" "$extra"
     confirm "确认安装？" y || die "已取消"
   fi
-  if ! probe_report "$addr" "$user" "$gid" "$PASS"; then
-    confirm "连接测试没有通过，仍然继续安装？" n || die "已取消，没有做任何修改"
-  fi
+  check_client_connection "$addr" "$user" "$gid" "$PASS"
 
   download_verified stat_client
   write_client_env "$addr" "$user" "$gid" "$alias" "$PASS" "$extra"
@@ -716,6 +731,7 @@ client_install() {
 }
 
 client_migrate() {
+  if is_installed client; then die "已安装客户端，请使用 client reconfig"; fi
   [ -f "$OLD_CLIENT_UNIT" ] || die "没有找到上游客户端 unit：$OLD_CLIENT_UNIT"
   local line
   line="$(grep -m1 '^ExecStart=' "$OLD_CLIENT_UNIT" || true)"
@@ -741,9 +757,7 @@ client_migrate() {
   [ -n "$gid" ] || [ -n "$user" ] || die "无法从 $OLD_CLIENT_UNIT 读出 -u/-g"
   local extra_s="${xwords[*]:-}"
   info "迁移客户端：地址 $addr，${gid:+分组 $gid 别名 $alias}${user:+主机 $user}${extra_s:+，额外参数 [$extra_s]}"
-  if ! probe_report "$addr" "$user" "$gid" "$pass"; then
-    confirm "连接测试没有通过（旧客户端可能本来就连不上），仍然迁移？" n || die "已取消，没有做任何修改"
-  fi
+  check_client_connection "$addr" "$user" "$gid" "$pass"
 
   download_verified stat_client
   local bk; bk="$(backup_dir)"
@@ -751,8 +765,8 @@ client_migrate() {
   write_client_env "$addr" "$user" "$gid" "$alias" "$pass" "$extra_s"
   install_binary stat_client "$DL_FILE"
   write_client_unit
-  systemctl disable --now stat_client.service >/dev/null 2>&1 || true
-  if start_unit client; then
+  if systemctl stop stat_client.service && start_unit client; then
+    systemctl disable stat_client.service
     mv -f "$OLD_CLIENT_UNIT" "$bk/stat_client.service.removed"
     systemctl daemon-reload
     info "迁移完成。旧 unit 备份在 $bk。/opt/ServerStatus/client 保持原样，确认无误后可手动删除。"
@@ -762,8 +776,10 @@ client_migrate() {
     esac
   else
     warn "新客户端启动失败，正在恢复旧服务"
-    systemctl disable --now "$CLIENT_UNIT" >/dev/null 2>&1 || true
-    systemctl enable --now stat_client.service || true
+    systemctl disable --now "$CLIENT_UNIT" || die "无法停用新客户端，请检查服务状态"
+    mv -f "$UNIT_DIR/$CLIENT_UNIT" "$bk/$CLIENT_UNIT.failed"
+    systemctl daemon-reload
+    systemctl start stat_client.service && wait_active stat_client.service || die "旧客户端恢复失败，备份在 $bk"
     die "迁移已回退"
   fi
 }
@@ -773,7 +789,7 @@ client_reconfig() {
   parse_client_opts "$@"
   load_client_env
   local addr="$E_ADDR" user="$E_USER" gid="$E_GID" alias="$E_ALIAS" pass="$E_PASS" extra="$E_EXTRA" interactive=0 mode=user
-  if [ $# -eq 0 ]; then
+  if [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$SKIP_PROBE" = 1 ]; }; then
     tty_ok || die "没有给出要修改的项（--addr/--user/--gid/--alias/--pass-file/--extra）"
     interactive=1
     tty_print '直接回车保留当前值。\n'
@@ -785,7 +801,7 @@ client_reconfig() {
     [ -z "$ANSWER" ] || pass="$ANSWER"
     ask "额外的 stat_client 参数（输入 - 清空）" "$extra"; extra="$ANSWER"; [ "$extra" != "-" ] || extra=""
   else
-    if [ "$O_SET_ADDR" = 1 ]; then validate_addr "$O_ADDR" || die "地址格式不对"; addr="$O_ADDR"; fi
+    if [ "$O_SET_ADDR" = 1 ]; then addr="$O_ADDR"; fi
     if [ "$O_SET_USER" = 1 ]; then user="$O_USER"; gid=""; alias=""; fi
     if [ "$O_SET_GID" = 1 ]; then gid="$O_GID"; user=""; fi
     if [ "$O_SET_ALIAS" = 1 ]; then alias="$O_ALIAS"; fi
@@ -801,9 +817,7 @@ client_reconfig() {
     print_client_summary "$addr" "$user" "$gid" "$alias" "$extra"
     confirm "确认修改？" y || die "已取消"
   fi
-  if ! probe_report "$addr" "$user" "$gid" "$pass"; then
-    confirm "新配置的连接测试没有通过，仍然应用？" n || die "已取消，配置保持不变"
-  fi
+  check_client_connection "$addr" "$user" "$gid" "$pass"
   cp -p "$CLIENT_ENV" "$CLIENT_ENV.bak"
   write_client_env "$addr" "$user" "$gid" "$alias" "$pass" "$extra"
   if start_unit client; then
@@ -812,7 +826,7 @@ client_reconfig() {
   else
     warn "客户端用新配置启动失败，正在恢复原配置"
     mv -f "$CLIENT_ENV.bak" "$CLIENT_ENV"
-    start_unit client || true
+    start_unit client || die "原配置已还原，但客户端仍未启动，请检查日志"
     die "配置已还原"
   fi
 }
@@ -858,7 +872,7 @@ write_new_server_conf() { # 文件 属组 http grpc native|docker
     extra="tls_dir = \"$CONF_DIR/tls\"
 workspace = \"/opt/serverstatus\""
   fi
-  install -d -o root -g root -m 0755 "$(dirname "$f")"
+  if [ "$mode" = native ]; then install -d -o root -g root -m 0755 "$(dirname "$f")"; fi
   cat >"$f.tmp" <<EOF
 # ServerStatus-Rust server config, generated by ssr.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ).
 # Full reference: https://github.com/zdz/ServerStatus-Rust/blob/master/config.toml
@@ -900,7 +914,7 @@ lint_server_conf() { # 提示已知的危险配置
     warn "$c 开启了 [log] 通知：它把事件写进容器里的 log_dir，而容器根文件系统只读，服务端会启动失败。请关闭它，或把 log_dir 改成 /data/logs"
   fi
   if grep -Eq '^[[:space:]]*(jwt_secret|admin_pass)[[:space:]]*=[[:space:]]*""' "$c"; then
-    warn "$c 的 admin_pass/jwt_secret 为空：每次重启都会随机生成新的，并打印到日志里"
+    warn "$c 的 admin_pass/jwt_secret 为空，每次重启都会随机生成。请设置固定的随机值，新版不会记录管理密码"
   fi
 }
 
@@ -961,7 +975,7 @@ srv_conf_test() { # $1 配置文件
 
 srv_restart() {
   if [ "$SRV_MODE" = docker ]; then docker_restart
-  else systemctl restart "$SERVER_UNIT"; wait_active "$SERVER_UNIT"; fi
+  else systemctl restart "$SERVER_UNIT" && wait_active "$SERVER_UNIT"; fi
 }
 
 # 配置刚改过、旧版本在 $SRV_CONF.bak：检查并重启，失败则还原
@@ -972,11 +986,24 @@ apply_server_conf_change() {
   fi
   if { [ "$SRV_MODE" = docker ] && docker_installed; } || { [ "$SRV_MODE" = native ] && is_installed server; }; then
     if ! srv_restart; then
-      mv -f "$SRV_CONF.bak" "$SRV_CONF"; srv_restart || true
+      mv -f "$SRV_CONF.bak" "$SRV_CONF"
+      srv_restart || die "原配置已还原，但重启失败，请检查服务状态"
       die "服务端用新配置启动失败，已还原"
     fi
   fi
   rm -f "$SRV_CONF.bak"
+}
+
+# 按字符串比较，避免主机名中的点号被解释为正则通配符。
+has_host_name() {
+  awk -v name="$1" '
+    /^[[:space:]]*\[/ { host = ($0 ~ /^[[:space:]]*\[\[hosts\]\]/) }
+    host && /^[[:space:]]*name[[:space:]]*=/ {
+      sub(/^[^=]*=[[:space:]]*/, "")
+      if (index($0, "\"" name "\"") == 1 || index($0, "\047" name "\047") == 1) found=1
+    }
+    END { exit !found }
+  ' "$SRV_CONF"
 }
 
 server_add_host() {
@@ -998,12 +1025,13 @@ server_add_host() {
     ask "位置（location，如 hk、us，可留空）" ""; loc="$ANSWER"
   fi
   check_name 主机名 "$name"
+  [[ "$name" != *:* ]] || die "HTTP 主机名不能包含冒号"
   [ -z "$alias" ] || [[ "$alias" =~ ^[^\"\\]{1,64}$ ]] || die "alias 不能包含引号或反斜杠"
   [ -z "$loc" ] || [[ "$loc" =~ ^[^\"\\]{1,16}$ ]] || die "location 不能包含引号或反斜杠"
   if grep -Eq "^[[:space:]]*hosts[[:space:]]*=" "$SRV_CONF"; then
     die "$SRV_CONF 使用内联的 hosts = [...] 写法，请用 ssr.sh server edit 手动添加"
   fi
-  if grep -Eq "name[[:space:]]*=[[:space:]]*\"$name\"" "$SRV_CONF"; then die "主机 '$name' 已存在"; fi
+  if has_host_name "$name"; then die "主机 '$name' 已存在"; fi
   local pass; pass="$(gen_secret)"
   cp -p "$SRV_CONF" "$SRV_CONF.bak"
   {
@@ -1090,7 +1118,7 @@ server_remove_host() {
     END { flush(); if (!removed) exit 3 }
   ' "$SRV_CONF" >"$WORK/server.toml.new" || rc=$?
   if [ "$rc" = 3 ]; then
-    if grep -Eq "name[[:space:]]*=[[:space:]]*\"$name\"" "$SRV_CONF"; then
+    if grep -Eq "^[[:space:]]*hosts[[:space:]]*=" "$SRV_CONF"; then
       die "主机 '$name' 写在内联的 hosts = [...] 里，请用 ssr.sh server edit 手动删除"
     fi
     die "没有找到主机 '$name'（ssr.sh server hosts 查看列表）"
@@ -1136,18 +1164,19 @@ server_edit() {
 
 server_show_admin() {
   need_server_conf
-  local u p
+  local u p cmd=server
+  if [ "$SRV_MODE" = docker ]; then cmd=docker; fi
   u="$(sed -nE 's/^[[:space:]]*admin_user[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SRV_CONF" | head -1)"
   p="$(sed -nE 's/^[[:space:]]*admin_pass[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SRV_CONF" | head -1)"
   printf '管理后台账号：%s\n' "${u:-admin}"
   if [ -n "$p" ]; then printf '管理后台密码：%s\n' "$p"
-  elif [ "$SRV_MODE" = docker ]; then printf '管理后台密码：配置里为空，每次启动随机生成，见 docker logs %s 2>&1 | grep -i admin\n' "$DOCKER_CTR"
-  else printf '管理后台密码：配置里为空，每次启动随机生成，见 journalctl -u %s | grep admin_pass\n' "$SERVER_UNIT"; fi
+  else warn "没有读到固定的 admin_pass，请用 ssr.sh $cmd edit 设置管理密码"; fi
 }
 
 server_migrate() {
+  if is_installed server; then die "已安装服务端，请使用 server edit"; fi
   [ -f "$OLD_SERVER_UNIT" ] || die "没有找到上游服务端 unit：$OLD_SERVER_UNIT"
-  local old="" c
+  local old="" c stats=""
   for c in "${OLD_SERVER_CONFS[@]}"; do if [ -f "$c" ]; then old="$c"; break; fi; done
   [ -n "$old" ] || die "没有找到上游配置：${OLD_SERVER_CONFS[*]}"
   [ ! -f "$SERVER_CONF" ] || die "$SERVER_CONF 已存在，请先移走"
@@ -1156,38 +1185,52 @@ server_migrate() {
   local bk; bk="$(backup_dir)"
   cp -p "$OLD_SERVER_UNIT" "$old" "$bk/"
   install -d -o root -g root -m 0755 "$CONF_DIR"
-  install -o root -g "$SERVER_USER" -m 0640 "$old" "$SERVER_CONF"
-  # 旧配置里的相对路径是相对 /opt/ServerStatus 的
-  local od; od="$(dirname "$old")"
-  if grep -Eq '^[[:space:]]*grpc_tls[[:space:]]*=[[:space:]]*[12]' "$SERVER_CONF"; then
-    local td; td="$(sed -nE 's/^[[:space:]]*tls_dir[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$SERVER_CONF" | head -1)"; td="${td:-tls}"
-    case "$td" in /*) ;; *) td="/opt/ServerStatus/$td"; [ -d "$td" ] || td="$od/${td##*/}" ;; esac
-    if [ -d "$td" ]; then
-      install -d -o root -g "$SERVER_USER" -m 0750 "$CONF_DIR/tls"
-      cp -p "$td"/* "$CONF_DIR/tls/"; chown root:"$SERVER_USER" "$CONF_DIR/tls"/*; chmod 0640 "$CONF_DIR/tls"/*
-      if grep -Eq '^[[:space:]]*tls_dir[[:space:]]*=' "$SERVER_CONF"; then
-        sed -i -E "s|^([[:space:]]*tls_dir[[:space:]]*=[[:space:]]*).*|\1\"$CONF_DIR/tls\"|" "$SERVER_CONF"
-      else
-        printf '\ntls_dir = "%s"\n' "$CONF_DIR/tls" >>"$SERVER_CONF"
+  local staged="$WORK/migrate.toml" od td
+  cp "$old" "$staged"
+  od="$(dirname "$old")"
+  if grep -Eq '^[[:space:]]*grpc_tls[[:space:]]*=[[:space:]]*[12]' "$staged"; then
+    td="$(toml_top_value "$staged" tls_dir)"; td="${td:-tls}"
+    case "$td" in /*) ;; *) if [ -d "/opt/ServerStatus/$td" ]; then td="/opt/ServerStatus/$td"; else td="$od/$td"; fi ;; esac
+    local certs=(server.pem server.key)
+    if [ "$(toml_top_value "$staged" grpc_tls)" = 2 ]; then certs+=(ca.pem); fi
+    for c in "${certs[@]}"; do [ -s "$td/$c" ] || die "缺少 TLS 文件 $td/$c，旧服务保持不变"; done
+    install -d -o root -g "$SERVER_USER" -m 0750 "$CONF_DIR/tls"
+    for c in "${certs[@]}"; do
+      if ! [ "$td/$c" -ef "$CONF_DIR/tls/$c" ]; then
+        install -o root -g "$SERVER_USER" -m 0640 "$td/$c" "$CONF_DIR/tls/$c"
       fi
-      info "已把 TLS 文件从 $td 复制到 $CONF_DIR/tls"
-    else
-      warn "grpc_tls 已开启，但找不到 TLS 目录 $td；请修改 $SERVER_CONF 里的 tls_dir"
-    fi
+    done
+    set_toml_top "$staged" tls_dir "\"$CONF_DIR/tls\""
   fi
+  conf_test "$DL_FILE" "$staged" || die "旧配置未通过新版检查，未停止旧服务"
+  # status.sh 的工作目录是 /opt/ServerStatus，配置可能放在其 server 子目录。
+  for c in /opt/ServerStatus/stats.json "$od/stats.json"; do
+    if [ -f "$c" ]; then stats="$c"; break; fi
+  done
+  install -d -o "$SERVER_USER" -g "$SERVER_USER" -m 0750 "$STATE_DIR"
+  if [ -e "$STATE_DIR/stats.json" ]; then cp -p "$STATE_DIR/stats.json" "$bk/stats.json.prev"; fi
+  install -o root -g "$SERVER_USER" -m 0640 "$staged" "$SERVER_CONF"
   lint_server_conf "$SERVER_CONF"
   install_binary stat_server "$DL_FILE"
   write_server_unit
-  systemctl disable --now stat_server.service >/dev/null 2>&1 || true
-  if start_unit server; then
+  # 停止旧进程后才复制，避免读到写了一半的 JSON。
+  if systemctl stop stat_server.service &&
+     { [ -z "$stats" ] || install -o "$SERVER_USER" -g "$SERVER_USER" -m 0600 "$stats" "$STATE_DIR/stats.json"; } &&
+     start_unit server; then
+    if [ -n "$stats" ]; then info "已迁移流量统计 $stats"; fi
+    systemctl disable stat_server.service
     mv -f "$OLD_SERVER_UNIT" "$bk/stat_server.service.removed"
     systemctl daemon-reload
     info "迁移完成。备份在 $bk。/opt/ServerStatus/server 保持原样，确认无误后可手动删除。"
   else
     warn "新服务端启动失败，正在恢复旧服务"
-    systemctl disable --now "$SERVER_UNIT" >/dev/null 2>&1 || true
+    systemctl disable --now "$SERVER_UNIT" || die "无法停用新服务端，请检查服务状态"
+    mv -f "$UNIT_DIR/$SERVER_UNIT" "$bk/$SERVER_UNIT.failed"
+    systemctl daemon-reload
     mv -f "$SERVER_CONF" "$bk/server.toml.failed"
-    systemctl enable --now stat_server.service || true
+    if [ -f "$bk/stats.json.prev" ]; then cp -p "$bk/stats.json.prev" "$STATE_DIR/stats.json"
+    elif [ -f "$STATE_DIR/stats.json" ]; then mv "$STATE_DIR/stats.json" "$bk/stats.json.failed"; fi
+    systemctl start stat_server.service && wait_active stat_server.service || die "旧服务端恢复失败，备份在 $bk"
     die "迁移已回退"
   fi
 }
@@ -1322,7 +1365,7 @@ toml_top_value() { # 文件 键 -> 顶层键的值（去掉引号）
 
 # 导入已有配置：主机、分组、密码、通知等保持不变，只改监听方式
 docker_import_conf() { # $1 来源配置
-  local src="$1" dst="$DOCKER_DIR/config.toml" t="$DOCKER_DIR/.config.toml.new" og ot d st
+  local src="$1" dst="$DOCKER_DIR/config.toml" t="$DOCKER_DIR/.config.toml.new" og ot
   og="$(toml_top_value "$src" grpc_addr)"; ot="$(toml_top_value "$src" grpc_tls)"
   install -o root -g "$DOCKER_UID" -m 0640 "$src" "$t"
   set_toml_top "$t" http_addr '"0.0.0.0:8080"'
@@ -1335,9 +1378,17 @@ docker_import_conf() { # $1 来源配置
     *) warn "原配置的 gRPC 对外提供服务（${og:-0.0.0.0:9394}${ot:+，grpc_tls=$ot}）。Docker 部署只经反代提供 HTTP，用 grpc:// 或 grpcs:// 上报的客户端需要改地址：
   sudo bash ssr.sh client reconfig --addr https://你的域名/report" ;;
   esac
-  # 每台主机的月流量基数保存在工作目录的 stats.json，一并带过来
-  d="$(dirname "$src")"
-  for st in "$d/stats.json" "$STATE_DIR/stats.json" /opt/ServerStatus/stats.json; do
+}
+
+docker_import_stats() {
+  local d st
+  d="$(dirname "$1")"
+  local sources=("$d/stats.json")
+  case "$1" in
+    "$SERVER_CONF") sources+=("$STATE_DIR/stats.json") ;;
+    /opt/ServerStatus/server/config.toml) sources+=(/opt/ServerStatus/stats.json) ;;
+  esac
+  for st in "${sources[@]}"; do
     if [ -f "$st" ]; then
       install -o "$DOCKER_UID" -g "$DOCKER_UID" -m 0600 "$st" "$DOCKER_DIR/data/stats.json"
       info "已复制流量统计 $st"
@@ -1453,7 +1504,10 @@ docker_init() {
   need_docker
   use_docker_server
   if docker_installed; then die "$DOCKER_DIR 已经有部署（ssr.sh docker status / upgrade）"; fi
-  if [ -e "$DOCKER_DIR/config.toml" ]; then die "$DOCKER_DIR/config.toml 已存在，请先移走，或用 --from 指定它"; fi
+  if [ -e "$DOCKER_DIR/config.toml" ] || [ -L "$DOCKER_DIR/config.toml" ]; then die "$DOCKER_DIR/config.toml 已存在，请先移走或改用空目录"; fi
+  if [ -L "$DOCKER_DIR/data" ] || [ -e "$DOCKER_DIR/data/stats.json" ] || [ -L "$DOCKER_DIR/data/stats.json" ]; then
+    die "$DOCKER_DIR/data 是符号链接或已有 stats.json，请先备份并改用空目录"
+  fi
   if docker inspect "$DOCKER_CTR" >/dev/null 2>&1; then die "已有名为 $DOCKER_CTR 的容器，请先删除它"; fi
   info "部署目录：$DOCKER_DIR"
 
@@ -1516,18 +1570,18 @@ docker_init() {
     if [ ! -d "$(dirname "$DOCKER_DIR")" ]; then install -d -o "$owner" -g "$(id -gn "$owner")" -m 0755 "$(dirname "$DOCKER_DIR")"; fi
     install -d -o "$owner" -g "$(id -gn "$owner")" -m 0755 "$DOCKER_DIR"
   fi
-  install -d -o "$DOCKER_UID" -g "$DOCKER_UID" -m 0700 "$DOCKER_DIR/data"
   if [ -n "$from" ]; then docker_import_conf "$from"
   else write_new_server_conf "$SRV_CONF" "$DOCKER_UID" "0.0.0.0:8080" "127.0.0.1:9394" docker; fi
   lint_server_conf "$SRV_CONF"
   if ! docker_conf_test "$D_REF" "$SRV_CONF"; then
     cat "$WORK/conftest.log" >&2 || true
-    if [ -n "$from" ]; then
-      rm -f "$SRV_CONF" "$DOCKER_DIR/data/stats.json"
-      if [ "$created_dir" = 1 ]; then rmdir "$DOCKER_DIR/data" "$DOCKER_DIR" 2>/dev/null || true; fi
-    fi
+    rm -f "$SRV_CONF"
+    if [ "$created_dir" = 1 ]; then rmdir "$DOCKER_DIR" 2>/dev/null || true; fi
     die "配置检查没有通过（${from:+导入的 }$SRV_CONF），没有启动容器"
   fi
+  # 配置验证完成后才允许修改数据目录。
+  install -d -o "$DOCKER_UID" -g "$DOCKER_UID" -m 0700 "$DOCKER_DIR/data"
+  if [ -n "$from" ]; then docker_import_stats "$from"; fi
   write_compose "$D_REF" "$net" "$bind" "$tz"
   chown "$owner":"$(id -gn "$owner")" "$DOCKER_DIR/compose.yaml"
   install -d -o root -g root -m 0755 "$CONF_DIR"
@@ -1692,7 +1746,7 @@ component_rollback() {
   install -o root -g root -m 0755 "$BIN_DIR/$comp.prev" "$BIN_DIR/.$comp.new"
   mv -f "$BIN_DIR/.$comp.new" "$BIN_DIR/$comp"
   if [ -f "$BIN_DIR/$comp.prev.version" ]; then cp -p "$BIN_DIR/$comp.prev.version" "$BIN_DIR/$comp.version"; else rm -f "$BIN_DIR/$comp.version"; fi
-  start_unit "$1"
+  start_unit "$1" || die "已恢复旧二进制，但 $1 未能启动，请检查日志"
   info "$comp 已回滚到 $(cat "$BIN_DIR/$comp.version" 2>/dev/null || sha256sum "$BIN_DIR/$comp" | cut -c1-16)"
 }
 
@@ -1738,7 +1792,10 @@ component_cmd() { # client|server 子命令 参数...
   local c="$1" sub="$2"; shift 2
   case "$c:$sub" in
     client:install) client_install "$@" ;;
-    client:migrate) client_migrate ;;
+    client:migrate)
+      if [ "${1:-}" = --skip-probe ]; then SKIP_PROBE=1; shift; fi
+      [ $# -eq 0 ] || die "用法：client migrate [--skip-probe]"
+      client_migrate ;;
     client:reconfig) client_reconfig "$@" ;;
     client:test) client_test ;;
     server:install) server_install "$@" ;;
@@ -1781,7 +1838,7 @@ multi_cmd() { # 命令 [client|server|docker] 参数...
       for c in "${comps[@]}"; do
         need_installed "$c"
         if [ "$c" = docker ]; then
-          if [ "$cmd" = restart ]; then dc restart >/dev/null 2>&1 || true; fi
+          if [ "$cmd" = restart ] && [ "$(ctr_state)" = running ]; then dc restart || die "Docker 服务端重启失败"; fi
           docker_start || die "Docker 服务端没能保持运行"
         else start_unit "$c" || die "$c 没能保持运行"; fi
       done ;;
@@ -2007,6 +2064,7 @@ main() {
     esac
   done
   [ "$SSR_VERSION" = latest ] || valid_tag "$SSR_VERSION" || die "版本号格式不对：$SSR_VERSION"
+  export SSR_VERSION # 菜单通过子进程执行操作，保留命令行指定的版本
   set -- "${args[@]}"
   local cmd="${1:-}"
   if [ $# -gt 0 ]; then shift; fi
