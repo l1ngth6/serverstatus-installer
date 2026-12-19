@@ -28,7 +28,6 @@ concurrency:
 
 env:
   UPSTREAM_REPO: zdz/ServerStatus-Rust
-  RUST_TOOLCHAIN: "1.97.0" # upstream needs >= 1.94
   BUILD_REVISION: "2"
   CARGO_TERM_COLOR: always
 
@@ -42,6 +41,7 @@ jobs:
       tag: ${{ steps.up.outputs.tag }}
       build: ${{ steps.up.outputs.build }}
       image: ${{ steps.up.outputs.image }}
+      rust: ${{ steps.rust.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +74,19 @@ jobs:
           echo "commit=$commit tag=$tag build=$build image=$image"
           { echo "commit=$commit"; echo "tag=$tag"; echo "build=$build"; echo "image=$image"; } >> "$GITHUB_OUTPUT"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.up.outputs.build == 'true'
+        with:
+          path: installer
+          persist-credentials: false
+      - name: Resolve Rust version from upstream manifests
+        if: steps.up.outputs.build == 'true'
+        id: rust
+        run: |
+          version="$(python3 installer/ci/rust_toolchain.py upstream)"
+          echo "Rust toolchain: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
@@ -91,6 +104,7 @@ jobs:
             runner: ubuntu-24.04-arm
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      RUSTUP_TOOLCHAIN: ${{ needs.check.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,9 +123,9 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
-          rustup default "$RUST_TOOLCHAIN"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustc -V
+          test "$(rustc -V | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -155,6 +169,8 @@ jobs:
   publish:
     needs: [check, build]
     runs-on: ubuntu-24.04
+    env:
+      RUST_TOOLCHAIN: ${{ needs.check.outputs.rust }}
     permissions:
       contents: write     # create the release
       id-token: write     # sign the attestation

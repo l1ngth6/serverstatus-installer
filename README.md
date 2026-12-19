@@ -259,6 +259,7 @@ ssr.sh ──▶ 按 --version、SSR_VERSION、version.pin 或 latest 选择版�
 ```
 
 - 定时任务每天检查上游。Release 已发布但 GHCR 缺少相应镜像时，下一次检查同一提交会校验 Release 的构建证明和文件哈希，单独补建镜像。也可以在 Actions 页面手动 Run workflow，指定任意上游分支、tag 或 SHA。
+- 需要编译时，工作流读取上游 server、client 和 common 的 `rust-version`，以三者中的最高要求选择 Rust 版本系列。旧提交最低使用 1.97。两个架构使用该系列同一个最新稳定补丁版，分别核对编译器版本，发布时将完整版本写入 `RELEASE`。
 - 不会自动更新任何机器：只有在机器上执行 `install` 或 `upgrade` 时才会安装新版本，出问题可以用 `rollback` 回到上一版。**批量部署时建议用 `--version` 固定成在测试机上验证过的版本。**
 - 从 `-r2` 开始，构建脚本保留 jsonwebtoken 的 `aws_lc_rs` 修复，显式初始化 Rustls，给普通 gRPC TLS 客户端加载系统 CA，移除启动和调试日志中的明文凭据。补丁位于 [ci/](ci/)，具体清单写入 Release 的 `RELEASE`。补丁无法匹配上游源码时构建会停止。
 - 每种架构都要通过实际的 gRPC TLS 和 mTLS 上报测试，才会发布。构建修订号独立于上游提交，旧版二进制不会随安装脚本更新。使用原生 gRPC TLS 前请先确认对应修复版已发布并升级两端。
