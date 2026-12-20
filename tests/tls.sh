@@ -35,6 +35,11 @@ EOF
   RUST_LOG=debug "$server" >server.log 2>&1 &
   spid=$!
   curl -fsS --retry 6 --retry-delay 1 --retry-connrefused --max-time 3 http://127.0.0.1:18080/ >/dev/null
+  # Exercise the selected JWT backend, including token verification.
+  token="$(curl -fsS --max-time 5 -H 'Content-Type: application/json' \
+    -d '{"username":"admin","password":"test-admin-secret"}' http://127.0.0.1:18080/api/admin/authorize \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')"
+  curl -fsS --max-time 5 -H "Authorization: Bearer $token" http://127.0.0.1:18080/api/admin/stats.json >/dev/null
   opts=()
   if [ "$mode" = 2 ]; then opts=(--mtls --tls-dir .); fi
   SSL_CERT_FILE="$tmp/ca.pem" SSR_PASS=test-host-secret "$client" -u test -a grpcs://127.0.0.1:19394 \
@@ -55,5 +60,5 @@ EOF
   if grep -Eq 'test-(admin|jwt|host)-secret' server.log client.log; then
     echo "Credential present in logs"; exit 1
   fi
-  echo "grpc_tls=$mode reporting OK"
+  echo "grpc_tls=$mode reporting and JWT authentication OK"
 done

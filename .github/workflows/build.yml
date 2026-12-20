@@ -157,7 +157,7 @@ jobs:
           done
           cp PATCHES dist/PATCHES
 
-      - name: Verify TLS, mTLS and credential logging
+      - name: Verify TLS, mTLS, JWT authentication and credential logging
         run: bash installer/tests/tls.sh "dist/stat_server-$TARGET" "dist/stat_client-$TARGET"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -12,8 +12,7 @@ if grep -qE '^jsonwebtoken = "10\.[^"]*"$' server/Cargo.toml; then
   sed -i -E 's/^jsonwebtoken = "(10\.[^"]*)"$/jsonwebtoken = { version = "\1", features = ["aws_lc_rs"] }/' server/Cargo.toml
   echo "jsonwebtoken-aws_lc_rs" >> ../PATCHES
 fi
-python3 "$(dirname "$0")/patch-upstream.py"
-echo "rustls-provider grpc-native-roots redact-credentials" >> ../PATCHES
+python3 "$(dirname "$0")/patch-upstream.py" >> ../PATCHES
 cargo metadata --format-version 1 >/dev/null
 packages > "$tmp/after"
 removed="$(comm -23 "$tmp/before" "$tmp/after")"

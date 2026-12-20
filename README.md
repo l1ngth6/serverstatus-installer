@@ -261,8 +261,8 @@ ssr.sh ──▶ 按 --version、SSR_VERSION、version.pin 或 latest 选择版�
 - 定时任务每天检查上游。Release 已发布但 GHCR 缺少相应镜像时，下一次检查同一提交会校验 Release 的构建证明和文件哈希，单独补建镜像。也可以在 Actions 页面手动 Run workflow，指定任意上游分支、tag 或 SHA。
 - 需要编译时，工作流读取上游 server、client 和 common 的 `rust-version`，以三者中的最高要求选择 Rust 版本系列。旧提交最低使用 1.97。两个架构使用该系列同一个最新稳定补丁版，分别核对编译器版本，发布时将完整版本写入 `RELEASE`。
 - 不会自动更新任何机器：只有在机器上执行 `install` 或 `upgrade` 时才会安装新版本，出问题可以用 `rollback` 回到上一版。**批量部署时建议用 `--version` 固定成在测试机上验证过的版本。**
-- 从 `-r2` 开始，构建脚本保留 jsonwebtoken 的 `aws_lc_rs` 修复，显式初始化 Rustls，给普通 gRPC TLS 客户端加载系统 CA，移除启动和调试日志中的明文凭据。补丁位于 [ci/](ci/)，具体清单写入 Release 的 `RELEASE`。补丁无法匹配上游源码时构建会停止。
-- 每种架构都要通过实际的 gRPC TLS 和 mTLS 上报测试，才会发布。构建修订号独立于上游提交，旧版二进制不会随安装脚本更新。使用原生 gRPC TLS 前请先确认对应修复版已发布并升级两端。
+- 新版上游自行初始化 Rustls 和 JWT 的 `ring` 后端。旧版仍按需应用 AWS-LC 兼容补丁。普通 gRPC TLS 保留上游内置的 Mozilla 根证书，同时加载系统 CA。mTLS 继续使用指定的 `ca.pem`。构建脚本还会移除启动和调试日志中的明文凭据。补丁位于 [ci/](ci/)，实际应用的清单写入 Release 的 `RELEASE`。无法识别的源码变更会中止构建。
+- 每种架构都要通过实际的 gRPC TLS 和 mTLS 上报、管理员 JWT 登录和凭据日志检查，才会发布。构建修订号独立于上游提交，旧版二进制不会随安装脚本更新。使用原生 gRPC TLS 前请先确认对应修复版已发布并升级两端。
 - 构建产物是静态 musl 二进制，不使用 UPX，并在 x86_64 和 aarch64 原生 runner 上分别构建。
 - 公开仓库连续 60 天没有提交时，GitHub 会自动停用定时任务。需要时去 Actions 页面重新启用即可。
 
@@ -297,8 +297,9 @@ ssr.sh ──▶ 按 --version、SSR_VERSION、version.pin 或 latest 选择版�
 在仓库根目录运行以下命令。脚本测试用临时目录模拟系统服务、下载和认证，不会访问实际服务器。
 
 ```bash
-shellcheck -S warning ssr.sh ci/*.sh tests/*.sh
+python3 -m unittest discover -s tests  # Python 3.11+
+shellcheck -S warning ssr.sh ssr-client.sh ci/*.sh tests/*.sh
 docker run --rm --network none -v "$PWD:/review:ro" ubuntu:24.04 bash /review/tests/installer.sh
 ```
 
-另可在 Linux 上运行 `bash tests/tls.sh /path/to/stat_server /path/to/stat_client` 测试实际二进制。需要 openssl、curl 以及空闲的本机端口 18080 和 19394。
+另可在 Linux 上运行 `bash tests/tls.sh /path/to/stat_server /path/to/stat_client` 测试实际二进制。需要 openssl、curl、Python 3 以及空闲的本机端口 18080 和 19394。
